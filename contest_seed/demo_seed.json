@@ -1,0 +1,429 @@
+{
+  "schema_version": "demo_seed.v1",
+  "project": {
+    "id": "demo-5386d0bf08",
+    "name": "Cozy Mountain Library",
+    "source_type": "archive",
+    "repository_ref": "seed://demo-5386d0bf08",
+    "baseline_commit": "5e88e745526d35abe1539935cc9501f49e898991",
+    "allowed_scope": [
+      "src/",
+      "supabase/",
+      "scripts/",
+      "docs/",
+      "README.md"
+    ],
+    "consent_scope": "masked_minimal_excerpt"
+  },
+  "sources": [
+    {
+      "id": "src-a70b9c0d0d",
+      "kind": "claude_code_jsonl",
+      "external_id": "demo-session",
+      "version": "claude-code-jsonl-v1"
+    }
+  ],
+  "evidences": [
+    {
+      "id": "ev-73f50831e0",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-2",
+      "safe_excerpt": "기획서·화면설계·프롬프트를 합쳐 PRD 작성(수용 기준은 '~하면 ~가 보인다', 미정 사항은 '남은 질문')",
+      "content_hash": null
+    },
+    {
+      "id": "ev-b21648cb46",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-3",
+      "safe_excerpt": "기능 40개·남은 질문 19개 PRD 작성",
+      "content_hash": null
+    },
+    {
+      "id": "ev-de336ded9c",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-4",
+      "safe_excerpt": "PRD는 저장소 파일로",
+      "content_hash": null
+    },
+    {
+      "id": "ev-37ae17b9ca",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-5",
+      "safe_excerpt": "docs/product/PRD.md 생성, 문서 지도 등록",
+      "content_hash": null
+    },
+    {
+      "id": "ev-f9f93f9304",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-6",
+      "safe_excerpt": "'사용자와 사용 상황' 인과관계 수정",
+      "content_hash": null
+    },
+    {
+      "id": "ev-3769d2acfd",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-7",
+      "safe_excerpt": "실물 타이머·플래너 반영, 휴식 시간 A안 추천",
+      "content_hash": null
+    },
+    {
+      "id": "ev-5ff004b602",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-8",
+      "safe_excerpt": "A안으로",
+      "content_hash": null
+    },
+    {
+      "id": "ev-86526b6170",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-9",
+      "safe_excerpt": "휴식 시간 행 반영",
+      "content_hash": null
+    },
+    {
+      "id": "ev-e9fda7a5a5",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-10",
+      "safe_excerpt": "프롬프트를 localStorage 저장 기준으로 수정",
+      "content_hash": null
+    },
+    {
+      "id": "ev-ae87a3127e",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-11",
+      "safe_excerpt": "SCREEN_DESIGN_PROMPT.md로 이름 변경, 저장·복구 규칙 추가",
+      "content_hash": null
+    },
+    {
+      "id": "ev-a1ceb8d19b",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-12",
+      "safe_excerpt": "v0는 시안 전용, 코드는 저장소에서 따로",
+      "content_hash": null
+    },
+    {
+      "id": "ev-462533609c",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-13",
+      "safe_excerpt": "실제 개발은 Three.js 직접+Tailwind 3+직접 만든 UI 추천",
+      "content_hash": null
+    },
+    {
+      "id": "ev-0ad3b91282",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-14",
+      "safe_excerpt": "응",
+      "content_hash": null
+    },
+    {
+      "id": "ev-ef09311772",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-15",
+      "safe_excerpt": "D-028 기록, PRD Q1 해결",
+      "content_hash": null
+    },
+    {
+      "id": "ev-001ff97476",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-16",
+      "safe_excerpt": "main에 바로 합치기로 진행",
+      "content_hash": null
+    },
+    {
+      "id": "ev-b428041322",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-17",
+      "safe_excerpt": "docs/prd 커밋 후 main fast-forward",
+      "content_hash": null
+    },
+    {
+      "id": "ev-31692541a5",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-18",
+      "safe_excerpt": "기획서 표현 맞추고 V2-P1-T01 진행, D 드라이브 우선",
+      "content_hash": null
+    },
+    {
+      "id": "ev-dbd6fbeb9b",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-19",
+      "safe_excerpt": "Vitest 5.1.1 구성, test·typecheck·build 통과, T01 완료",
+      "content_hash": null
+    },
+    {
+      "id": "ev-b2f2939e26",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-20",
+      "safe_excerpt": "세션에 개인정보 있나",
+      "content_hash": null
+    },
+    {
+      "id": "ev-1d18453249",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-21",
+      "safe_excerpt": "저장소·git 이력에 Gmail·PC 사용자명 0건",
+      "content_hash": null
+    },
+    {
+      "id": "ev-bd600cba46",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-22",
+      "safe_excerpt": "채팅 로그를 4000자 미만 log로",
+      "content_hash": null
+    },
+    {
+      "id": "ev-7b21e23441",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-23",
+      "safe_excerpt": "핵심 요약 .log 저장",
+      "content_hash": null
+    },
+    {
+      "id": "ev-a1b52a70bf",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-24",
+      "safe_excerpt": "원본 JSONL 기반 4000자 미만 JSONL로",
+      "content_hash": null
+    },
+    {
+      "id": "ev-3c48326b52",
+      "source_id": "src-a70b9c0d0d",
+      "locator": "log:289b4a29-526f-4f72-9053-346fb54fac3d#line-25",
+      "safe_excerpt": "이 파일 작성",
+      "content_hash": null
+    }
+  ],
+  "events": [
+    {
+      "id": "76383960826f434b",
+      "actor": "HUMAN_INTERFACE",
+      "action": "REQUEST",
+      "occurred_at": null,
+      "summary": "기획서, 화면설계, 프롬프트를 합쳐 PRD 작성 요청"
+    },
+    {
+      "id": "061ddb200f4c412f",
+      "actor": "AI",
+      "action": "IMPLEMENT",
+      "occurred_at": null,
+      "summary": "기능 40개와 남은 질문 19개를 포함한 PRD 작성"
+    },
+    {
+      "id": "5b2399ccb163433a",
+      "actor": "AI",
+      "action": "IMPLEMENT",
+      "occurred_at": null,
+      "summary": "docs/product/PRD.md 생성 및 문서 지도 등록"
+    },
+    {
+      "id": "197cbc4666eb49eb",
+      "actor": "AI",
+      "action": "PROPOSE",
+      "occurred_at": null,
+      "summary": "휴식 시간 A안 추천"
+    },
+    {
+      "id": "bc838498cf8c42fa",
+      "actor": "HUMAN_INTERFACE",
+      "action": "DECIDE",
+      "occurred_at": null,
+      "summary": "휴식 시간 A안으로 결정"
+    },
+    {
+      "id": "43b0c99d1b46410c",
+      "actor": "AI",
+      "action": "PROPOSE",
+      "occurred_at": null,
+      "summary": "실제 개발 방안으로 Three.js 직접+Tailwind 3+직접 만든 UI 추천"
+    },
+    {
+      "id": "ef5a556053ea4cd8",
+      "actor": "HUMAN_INTERFACE",
+      "action": "APPROVE",
+      "occurred_at": null,
+      "summary": "개발 방안 제안 승인"
+    },
+    {
+      "id": "5852a80d63d74324",
+      "actor": "AI",
+      "action": "IMPLEMENT",
+      "occurred_at": null,
+      "summary": "docs/prd 커밋 후 main fast-forward 진행"
+    },
+    {
+      "id": "0927d4506587405e",
+      "actor": "AI",
+      "action": "IMPLEMENT",
+      "occurred_at": null,
+      "summary": "Vitest 5.1.1 구성 및 테스트, 타입체크, 빌드 완료로 T01 완료"
+    },
+    {
+      "id": "b37206de7cb04b12",
+      "actor": "AI",
+      "action": "VERIFY",
+      "occurred_at": null,
+      "summary": "저장소 및 git 이력 내 개인정보(Gmail, PC 사용자명) 0건 검증"
+    }
+  ],
+  "event_evidence": [
+    {
+      "event_id": "061ddb200f4c412f",
+      "evidence_id": "ev-b21648cb46",
+      "relation_status": "supports"
+    },
+    {
+      "event_id": "0927d4506587405e",
+      "evidence_id": "ev-dbd6fbeb9b",
+      "relation_status": "supports"
+    },
+    {
+      "event_id": "197cbc4666eb49eb",
+      "evidence_id": "ev-3769d2acfd",
+      "relation_status": "supports"
+    },
+    {
+      "event_id": "43b0c99d1b46410c",
+      "evidence_id": "ev-462533609c",
+      "relation_status": "supports"
+    },
+    {
+      "event_id": "5852a80d63d74324",
+      "evidence_id": "ev-b428041322",
+      "relation_status": "supports"
+    },
+    {
+      "event_id": "5b2399ccb163433a",
+      "evidence_id": "ev-37ae17b9ca",
+      "relation_status": "supports"
+    },
+    {
+      "event_id": "76383960826f434b",
+      "evidence_id": "ev-73f50831e0",
+      "relation_status": "supports"
+    },
+    {
+      "event_id": "b37206de7cb04b12",
+      "evidence_id": "ev-1d18453249",
+      "relation_status": "supports"
+    },
+    {
+      "event_id": "bc838498cf8c42fa",
+      "evidence_id": "ev-5ff004b602",
+      "relation_status": "supports"
+    },
+    {
+      "event_id": "ef5a556053ea4cd8",
+      "evidence_id": "ev-0ad3b91282",
+      "relation_status": "supports"
+    }
+  ],
+  "decisions": [
+    {
+      "id": "cf536eb6e91c4f1c",
+      "problem": "기획서, 화면설계, 프롬프트를 합쳐 PRD 작성 요청",
+      "alternatives": [
+        "휴식 시간 A안 추천"
+      ],
+      "constraints": [],
+      "decision": "휴식 시간 A안으로 결정",
+      "state": "DECIDED",
+      "previous_id": null
+    }
+  ],
+  "decision_events": [
+    {
+      "decision_id": "cf536eb6e91c4f1c",
+      "event_id": "0927d4506587405e",
+      "relation_type": "implemented_by",
+      "status": "DIRECT_OBSERVED"
+    },
+    {
+      "decision_id": "cf536eb6e91c4f1c",
+      "event_id": "197cbc4666eb49eb",
+      "relation_type": "alternative",
+      "status": "DIRECT_OBSERVED"
+    },
+    {
+      "decision_id": "cf536eb6e91c4f1c",
+      "event_id": "5852a80d63d74324",
+      "relation_type": "implemented_by",
+      "status": "DIRECT_OBSERVED"
+    },
+    {
+      "decision_id": "cf536eb6e91c4f1c",
+      "event_id": "76383960826f434b",
+      "relation_type": "problem",
+      "status": "DIRECT_OBSERVED"
+    },
+    {
+      "decision_id": "cf536eb6e91c4f1c",
+      "event_id": "b37206de7cb04b12",
+      "relation_type": "verified_by",
+      "status": "DIRECT_OBSERVED"
+    },
+    {
+      "decision_id": "cf536eb6e91c4f1c",
+      "event_id": "bc838498cf8c42fa",
+      "relation_type": "decided_by",
+      "status": "DIRECT_OBSERVED"
+    },
+    {
+      "decision_id": "cf536eb6e91c4f1c",
+      "event_id": "ef5a556053ea4cd8",
+      "relation_type": "approved_by",
+      "status": "DIRECT_OBSERVED"
+    }
+  ],
+  "claims": [
+    {
+      "id": "1f7bed82826a4f9d",
+      "statement": "핵심 기술 결정과 구현 근거를 분석한다",
+      "verification_status": "CORROBORATED",
+      "uncertainty_reason": null,
+      "decision_id": null
+    }
+  ],
+  "claim_evidence": [
+    {
+      "claim_id": "1f7bed82826a4f9d",
+      "evidence_id": "ev-0ad3b91282"
+    },
+    {
+      "claim_id": "1f7bed82826a4f9d",
+      "evidence_id": "ev-1d18453249"
+    },
+    {
+      "claim_id": "1f7bed82826a4f9d",
+      "evidence_id": "ev-3769d2acfd"
+    },
+    {
+      "claim_id": "1f7bed82826a4f9d",
+      "evidence_id": "ev-37ae17b9ca"
+    },
+    {
+      "claim_id": "1f7bed82826a4f9d",
+      "evidence_id": "ev-462533609c"
+    },
+    {
+      "claim_id": "1f7bed82826a4f9d",
+      "evidence_id": "ev-5ff004b602"
+    },
+    {
+      "claim_id": "1f7bed82826a4f9d",
+      "evidence_id": "ev-73f50831e0"
+    },
+    {
+      "claim_id": "1f7bed82826a4f9d",
+      "evidence_id": "ev-b21648cb46"
+    },
+    {
+      "claim_id": "1f7bed82826a4f9d",
+      "evidence_id": "ev-b428041322"
+    },
+    {
+      "claim_id": "1f7bed82826a4f9d",
+      "evidence_id": "ev-dbd6fbeb9b"
+    }
+  ],
+  "reviews": []
+}

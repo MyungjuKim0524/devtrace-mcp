@@ -1,0 +1,38 @@
+# Secrets, raw logs, and local runtime data (never include in contest image)
+.env
+.env.*
+!.env.example
+!.env.contest.example
+*.pem
+*.key
+secrets/
+private/
+raw_logs/
+real_samples/
+**/real_samples/
+logs/
+local_data/
+evaluation/
+
+# Frontend & prototype (not part of contest MCP server image)
+frontend/
+experiments/
+
+# Git & Python caches / virtualenvs
+.git/
+.venv/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+backend/tests/
+
+# Docs & IDE
+docs/
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
