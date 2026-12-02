@@ -261,7 +261,9 @@ def load_demo_seed_into_db(db: Session, seed_path: Path) -> dict[str, int]:
                 source_id=str(e["source_id"]),
                 locator=str(e["locator"]),
                 safe_excerpt=str(e["safe_excerpt"]),
-                content_hash=str(e["content_hash"]),
+                content_hash=(
+                    str(e["content_hash"]) if e.get("content_hash") is not None else None
+                ),
             )
         )
     db.flush()

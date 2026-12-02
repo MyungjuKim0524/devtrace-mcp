@@ -378,8 +378,8 @@
     {
       "id": "1f7bed82826a4f9d",
       "statement": "핵심 기술 결정과 구현 근거를 분석한다",
-      "verification_status": "CORROBORATED",
-      "uncertainty_reason": null,
+      "verification_status": "UNDETERMINED",
+      "uncertainty_reason": "프로젝트 오너 검토: 이 문장은 분석 목표 문구이며 검증 가능한 사실 주장이 아니다. 근거 연결만으로 교차 확인(CORROBORATED)으로 볼 수 없어 판단을 유보한다.",
       "decision_id": null
     }
   ],
@@ -425,5 +425,13 @@
       "evidence_id": "ev-dbd6fbeb9b"
     }
   ],
-  "reviews": []
+  "reviews": [
+    {
+      "id": "da131816-8c18-4870-9418-e08d6be36053",
+      "claim_id": "1f7bed82826a4f9d",
+      "event_id": null,
+      "review_status": "deferred",
+      "user_statement": "프로젝트 오너 검토: 이 문장은 분석 목표 문구이며 검증 가능한 사실 주장이 아니다. 근거 연결만으로 교차 확인(CORROBORATED)으로 볼 수 없어 판단을 유보한다."
+    }
+  ]
 }
