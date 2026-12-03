@@ -35,22 +35,38 @@ class ProjectRepository:
         project = self.get_project(project_id)
         if project is None:
             return False
-        self._session.delete(project)
-        self._session.commit()
 
         safe_name = Path(project_id).name
-        if not safe_name or safe_name in {".", ".."}:
+        if (
+            not safe_name
+            or safe_name != project_id
+            or safe_name in {".", ".."}
+            or "/" in project_id
+            or "\\" in project_id
+        ):
+            self._session.delete(project)
+            self._session.commit()
             return True
 
         for base_dir in (log_dir, repos_dir):
             if base_dir is None:
                 continue
             resolved_base = base_dir.resolve()
-            target_dir = (resolved_base / safe_name).resolve()
+            candidate = resolved_base / safe_name
+            if candidate.is_symlink() or (
+                hasattr(candidate, "is_junction") and candidate.is_junction()
+            ):
+                continue
+            target_dir = candidate.resolve()
             if (
                 target_dir != resolved_base
                 and target_dir.is_relative_to(resolved_base)
-                and target_dir.exists()
+                and target_dir.is_dir()
             ):
                 shutil.rmtree(target_dir)
+        # Delete filesystem artifacts before committing the DB deletion. If a
+        # filesystem operation fails, the project row remains discoverable so
+        # retention cleanup can retry instead of orphaning sensitive artifacts.
+        self._session.delete(project)
+        self._session.commit()
         return True

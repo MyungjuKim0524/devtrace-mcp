@@ -31,6 +31,32 @@ def _gemini_response_json_schema(value: Any) -> Any:
     return value
 
 
+_REASON_TOKEN_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+
+
+def _safe_error_reason(resp: httpx.Response) -> str:
+    """Return provider status/reason codes only (e.g. INVALID_ARGUMENT/API_KEY_INVALID).
+
+    Free-text messages and metadata are dropped so no request data or key material can
+    leak into errors, traces or logs.
+    """
+    try:
+        err = resp.json().get("error", {})
+    except (ValueError, AttributeError):
+        return ""
+    if not isinstance(err, dict):
+        return ""
+    tokens: list[str] = []
+    status = err.get("status")
+    if isinstance(status, str) and _REASON_TOKEN_RE.match(status):
+        tokens.append(status)
+    for detail in err.get("details") or []:
+        reason = detail.get("reason") if isinstance(detail, dict) else None
+        if isinstance(reason, str) and _REASON_TOKEN_RE.match(reason) and reason not in tokens:
+            tokens.append(reason)
+    return "/".join(tokens[:3])
+
+
 class DailyQuotaExhaustedError(RuntimeError):
     """Raised when daily free-tier quota is exhausted (maps to budget_stop)."""
 
@@ -119,9 +145,11 @@ class GeminiFreeLLMClient:
                         f"GEMINI_HTTP_{resp.status_code}", "Gemini server error."
                     )
 
+                reason = _safe_error_reason(resp)
                 raise GeminiResponseError(
                     f"GEMINI_HTTP_{resp.status_code}",
-                    f"Gemini API request failed (HTTP {resp.status_code}).",
+                    f"Gemini API request failed (HTTP {resp.status_code}"
+                    + (f", {reason})." if reason else ")."),
                 )
 
         raise DailyQuotaExhaustedError("Rate limit retries exhausted.")

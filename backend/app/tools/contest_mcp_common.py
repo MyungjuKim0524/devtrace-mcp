@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import hmac
 import json
@@ -94,8 +95,79 @@ def paginate_items[T](
     }
 
 
-def _json_len(payload: dict[str, Any]) -> int:
-    return len(json.dumps(payload, ensure_ascii=False, default=str))
+def _json_len(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, default=str))
+
+
+def _collect_nested_lists(
+    node: Any,
+    *,
+    prefix: str = "",
+    depth: int = 0,
+    out: list[tuple[str, list[Any]]] | None = None,
+) -> list[tuple[str, list[Any]]]:
+    """Collect lists in dicts up to depth 3, excluding top-level 'items'/'truncated_fields'."""
+    if out is None:
+        out = []
+    if depth >= 3 or not isinstance(node, dict):
+        return out
+    for key in sorted(node.keys(), key=lambda k: str(k)):
+        key_str = str(key)
+        if depth == 0 and key_str in ("items", "truncated_fields"):
+            continue
+        val = node[key]
+        path = f"{prefix}.{key_str}" if prefix else key_str
+        if isinstance(val, list):
+            if len(val) > 1:
+                out.append((path, val))
+        elif isinstance(val, dict):
+            _collect_nested_lists(val, prefix=path, depth=depth + 1, out=out)
+    return out
+
+
+def _collect_nested_strings(
+    node: Any,
+    *,
+    prefix: str = "",
+    depth: int = 0,
+    out: list[tuple[str, dict[Any, Any] | list[Any], Any, str]] | None = None,
+) -> list[tuple[str, dict[Any, Any] | list[Any], Any, str]]:
+    """Collect strings up to depth 3 with parent container and key/index."""
+    if out is None:
+        out = []
+    if depth >= 3:
+        return out
+    if isinstance(node, dict):
+        for key in sorted(node.keys(), key=lambda k: str(k)):
+            key_str = str(key)
+            if depth == 0 and key_str in ("truncated", "truncated_fields"):
+                continue
+            val = node[key]
+            path = f"{prefix}.{key_str}" if prefix else key_str
+            if isinstance(val, str):
+                out.append((path, node, key, val))
+            elif isinstance(val, (dict, list)):
+                _collect_nested_strings(val, prefix=path, depth=depth + 1, out=out)
+    elif isinstance(node, list):
+        for idx, val in enumerate(node):
+            path = f"{prefix}[{idx}]"
+            if isinstance(val, str):
+                out.append((path, node, idx, val))
+            elif isinstance(val, (dict, list)):
+                _collect_nested_strings(val, prefix=path, depth=depth + 1, out=out)
+    return out
+
+
+def _is_preservable_scalar(val: Any) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, bool):
+        return True
+    if isinstance(val, (int, float)):
+        return True
+    if isinstance(val, str):
+        return len(val) <= 200
+    return False
 
 
 def cap_tool_response(payload: dict[str, Any], *, max_chars: int = 16000) -> dict[str, Any]:
@@ -103,36 +175,103 @@ def cap_tool_response(payload: dict[str, Any], *, max_chars: int = 16000) -> dic
     if _json_len(payload) <= max_chars:
         return payload
 
-    capped = dict(payload)
+    capped = copy.deepcopy(payload)
     capped["truncated"] = True
 
     # 1) If paginated list envelope, pop trailing items until it fits.
     if isinstance(capped.get("items"), list):
         items = list(capped["items"])
         offset = int(capped.get("offset", 0)) if isinstance(capped.get("offset"), int) else 0
-        while items and _json_len({**capped, "items": items}) > max_chars:
+        def _page(kept: list[Any]) -> dict[str, Any]:
+            # Measure with the has_more/next_cursor that will actually be sent; checking
+            # without them let a borderline page overflow and fall through to the error
+            # fallback, losing every item (found in TC-21 review).
+            page = {**capped, "items": kept}
+            if kept:
+                page["has_more"] = True
+                page["next_cursor"] = encode_cursor(offset + len(kept))
+            return page
+
+        while items and _json_len(_page(items)) > max_chars:
             items.pop()
-        capped["items"] = items
-        if items:
-            capped["has_more"] = True
-            capped["next_cursor"] = encode_cursor(offset + len(items))
+        capped = _page(items)
         if _json_len(capped) <= max_chars:
             return capped
 
     # 2) Trim known large text fields if present.
+    step2_trimmed_orig_lens: dict[str, int] = {}
     for key in ("safe_excerpt", "summary", "content", "diff", "message"):
         val = capped.get(key)
         if isinstance(val, str) and len(val) > 120:
+            step2_trimmed_orig_lens[key] = len(val)
             capped[key] = val[: max(80, max_chars // 4)] + "...[truncated]"
             if _json_len(capped) <= max_chars:
                 return capped
 
-    # 3) Final fallback envelope guaranteed within max_chars.
-    fallback = {
+    truncated_fields: dict[str, dict[str, int]] = {}
+    if isinstance(capped.get("truncated_fields"), dict):
+        truncated_fields = dict(capped["truncated_fields"])
+
+    # 2a) Reduce nested lists (excluding top-level 'items') up to depth 3 by halving the longest.
+    original_list_totals: dict[str, int] = {}
+    while (
+        _json_len({**capped, "truncated_fields": truncated_fields} if truncated_fields else capped)
+        > max_chars
+    ):
+        candidates = _collect_nested_lists(capped)
+        if not candidates:
+            break
+        target_path, target_list = min(
+            candidates,
+            key=lambda item: (-_json_len(item[1]), item[0]),
+        )
+
+        if target_path not in original_list_totals:
+            original_list_totals[target_path] = len(target_list)
+        keep_count = max(1, len(target_list) // 2)
+        del target_list[keep_count:]
+        truncated_fields[target_path] = {
+            "kept": keep_count,
+            "total": original_list_totals[target_path],
+        }
+        capped["truncated_fields"] = truncated_fields
+        if _json_len(capped) <= max_chars:
+            return capped
+
+    # 2b) Truncate long strings up to depth 3, longest first.
+    keep_str_len = max(80, max_chars // 20)
+    suffix = "...[truncated]"
+    string_entries = _collect_nested_strings(capped)
+    # Sort by current length descending, then path ascending for determinism.
+    string_entries.sort(key=lambda item: (-len(item[3]), item[0]))
+    for path, parent, key_or_idx, val in string_entries:
+        if len(val) <= keep_str_len + len(suffix):
+            continue
+        orig_len = step2_trimmed_orig_lens.get(path, len(val))
+        parent[key_or_idx] = val[:keep_str_len] + suffix
+        truncated_fields[path] = {"truncated_chars": orig_len - keep_str_len}
+        capped["truncated_fields"] = truncated_fields
+        if _json_len(capped) <= max_chars:
+            return capped
+
+    # 3) Final fallback envelope guaranteed within max_chars, preserving top-level scalars.
+    fallback: dict[str, Any] = {
         "truncated": True,
         "error": "RESPONSE_TOO_LARGE",
         "message": "Response exceeded max_chars limit; narrow query or page size.",
     }
-    if _json_len(fallback) <= max_chars:
-        return fallback
-    return {"truncated": True}
+    if _json_len(fallback) > max_chars:
+        return {"truncated": True}
+
+    for key in sorted(payload.keys(), key=lambda k: str(k)):
+        key_str = str(key)
+        if key_str in ("truncated", "error", "message", "truncated_fields"):
+            continue
+        val = payload[key]
+        if not _is_preservable_scalar(val):
+            continue
+        candidate = {**fallback, key_str: val}
+        if _json_len(candidate) <= max_chars:
+            fallback[key_str] = val
+
+    return fallback

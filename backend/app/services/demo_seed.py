@@ -237,6 +237,7 @@ def load_demo_seed_into_db(db: Session, seed_path: Path) -> dict[str, int]:
             baseline_commit=str(proj_data["baseline_commit"]),
             allowed_scope=list(proj_data.get("allowed_scope", [])),
             consent_scope=str(proj_data.get("consent_scope", "masked_minimal_excerpt")),
+            visibility="demo",
         )
     )
     db.flush()

@@ -51,13 +51,13 @@ def validate_allowed_scope(scope: list[str]) -> list[str]:
     for entry in scope:
         norm = entry.strip().replace("\\", "/")
         if not norm or norm.startswith("/") or ".." in Path(norm).parts or ":" in norm:
-            raise RepoRegistrationError(f"Invalid scope entry: {entry}")
+            raise RepoRegistrationError("Invalid scope entry.")
         lowered = norm.lower()
         if any(
             lowered == prefix.rstrip("/") or lowered.startswith(prefix)
             for prefix in _FORBIDDEN_SCOPE_PREFIXES
         ):
-            raise RepoRegistrationError(f"Forbidden sensitive scope entry: {entry}")
+            raise RepoRegistrationError("Forbidden sensitive scope entry.")
         cleaned.append(norm)
     return cleaned
 
@@ -67,7 +67,7 @@ def resolve_local_git_commit(repo_root: Path, commit_ref: str) -> str:
     try:
         out = run_git(repo_root, "rev-parse", ["--verify", f"{commit_ref}^{{commit}}"])
     except GitRunnerError as exc:
-        raise RepoRegistrationError(f"Commit ref '{commit_ref}' could not be verified.") from exc
+        raise RepoRegistrationError("Commit ref could not be verified.") from exc
     sha = out.strip()
     if not _COMMIT_SHA_RE.match(sha):
         raise RepoRegistrationError("Resolved git commit SHA is invalid.")

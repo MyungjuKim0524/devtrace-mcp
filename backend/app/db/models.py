@@ -46,6 +46,10 @@ class Project(Base):
         DateTime(timezone=True), nullable=True
     )
     consent_scope: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    visibility: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="private", server_default="private"
+    )
+    access_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utc_now
     )
@@ -89,6 +93,8 @@ class Evidence(Base):
     __table_args__ = (
         UniqueConstraint("project_id", "id", name="uq_evidence_project_id"),
         Index("ix_evidence_project_source", "project_id", "source_id"),
+        Index("ix_evidence_project_analyzed", "project_id", "analyzed_run_id"),
+        Index("ix_evidence_project_seq", "project_id", "seq"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
@@ -101,6 +107,10 @@ class Evidence(Base):
     locator: Mapped[str] = mapped_column(String(500), nullable=False)
     safe_excerpt: Mapped[str | None] = mapped_column(Text, nullable=True)
     content_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    analyzed_run_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("agent_runs.id", ondelete="SET NULL"), nullable=True
+    )
+    seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
     source: Mapped[Source] = relationship(back_populates="evidences")
 
@@ -199,6 +209,9 @@ class Claim(Base):
     uncertainty_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     decision_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("decision_records.id", ondelete="SET NULL"), nullable=True
+    )
+    created_run_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("agent_runs.id", ondelete="SET NULL"), nullable=True
     )
 
 
@@ -321,6 +334,41 @@ class RegistrationJob(Base):
     project_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("projects.id", ondelete="SET NULL"), nullable=True
     )
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    summary: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now
+    )
+
+
+class LlmUsageDaily(Base):
+    __tablename__ = "llm_usage_daily"
+
+    usage_date: Mapped[str] = mapped_column(String(10), primary_key=True)
+    scope_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    call_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now
+    )
+
+
+class InvestigationJob(Base):
+    __tablename__ = "investigation_jobs"
+    __table_args__ = (
+        Index("ix_investigation_jobs_project_status", "project_id", "status", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING")
+    goal: Mapped[str] = mapped_column(Text, nullable=False)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     summary: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)

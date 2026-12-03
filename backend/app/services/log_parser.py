@@ -126,3 +126,38 @@ def parse_claude_code_jsonl(
         skipped_by_type=skipped_by_type,
         deferred_attachment_count=deferred_attachment_count,
     )
+
+
+def parse_plain_text_log(
+    raw_text: str,
+    *,
+    source_external_id: str,
+    format_version: str = "plain-text-v1",
+) -> ParsedSessionLog:
+    """Parse plain text lines into ParsedSessionLog (1 non-empty line = 1 unknown-role message)."""
+    messages: list[ParsedLogMessage] = []
+    for line_no, line in enumerate(raw_text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        msg_id = f"line-{line_no}"
+        messages.append(
+            ParsedLogMessage(
+                message_id=msg_id,
+                role="unknown",
+                timestamp=None,
+                locator=f"log:{source_external_id}#{msg_id}",
+                text=stripped,
+                tool_names=[],
+            )
+        )
+
+    if not messages:
+        raise LogParseError("No non-empty lines found in plain_text input.")
+
+    return ParsedSessionLog(
+        source_tool="plain_text_log",
+        format_version=format_version,
+        session_id=source_external_id,
+        messages=messages,
+    )

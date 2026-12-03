@@ -52,10 +52,12 @@ def prepare_outbound_excerpt(
     masked = mask_sensitive_text(raw_text)
     words = load_redaction_words(redaction_file)
     masked = apply_redaction_words(masked, words)
+    # Re-apply masking after custom redaction words in case replacement joined patterns.
+    masked = mask_sensitive_text(masked)
 
     if max_chars <= 0:
         raise SensitiveDataBlockedError("Invalid minimal excerpt limit.")
-    truncated = masked[:max_chars]
+    truncated = mask_sensitive_text(masked[:max_chars])
 
     if detect_sensitive_types(truncated):
         raise SensitiveDataBlockedError("Unmasked sensitive patterns remain after masking.")

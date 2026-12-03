@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import hmac
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -25,14 +26,22 @@ from app.db.models import (
     ToolTrace,
 )
 from app.repositories.project_repo import ProjectRepository
-from app.security.masking import mask_sensitive_text, scan_sensitive_findings
+from app.security.masking import (
+    mask_sensitive_text,
+    sanitize_repository_ref_for_display,
+    scan_sensitive_findings,
+)
 from app.services.llm_factory import LLMProjectContext, build_llm_client
 from app.services.llm_guard import SensitiveDataBlockedError
 from app.services.log_parser import LogParseError, parse_claude_code_jsonl
 from app.services.repo_registration import RepoRegistrationError, validate_repo_registration
 from app.services.report_service import build_project_report
 from app.services.review_service import ReviewResumeError, submit_review_and_resume
-from app.services.run_persistence import build_locator_excerpt, persist_investigation_outcome
+from app.services.run_persistence import (
+    build_unanalyzed_locator_windows,
+    count_project_evidence_analysis,
+    persist_investigation_outcome,
+)
 from app.tools.mcp_adapter import build_default_p0_registry
 from app.tools.scope_guard import ToolScopeContext
 from app.trace.db_sink import CompositeTraceSink
@@ -81,7 +90,11 @@ class ReviewBody(BaseModel):
 def _api_error(status: int, code: str, message: str) -> HTTPException:
     return HTTPException(
         status_code=status,
-        detail={"code": code, "message": message, "request_id": uuid.uuid4().hex[:12]},
+        detail={
+            "code": code,
+            "message": mask_sensitive_text(message),
+            "request_id": uuid.uuid4().hex[:12],
+        },
     )
 
 
@@ -101,9 +114,11 @@ def list_projects(
         out.append(
             {
                 "project_id": p.id,
-                "name": p.name,
+                "name": mask_sensitive_text(p.name),
                 "source_type": p.source_type,
-                "repository_ref": p.repository_ref,
+                "repository_ref": sanitize_repository_ref_for_display(
+                    p.source_type, p.repository_ref
+                ),
                 "baseline_commit": p.baseline_commit,
                 "allowed_scope": p.allowed_scope,
                 "latest_run_state": latest_run.state if latest_run else None,
@@ -155,7 +170,14 @@ def delete_project(
     project_id: str,
     db: Annotated[Session, Depends(get_db_session)],
     cfg: Annotated[Settings, Depends(get_settings)],
+    confirm_project_id: Annotated[str | None, Header(alias="X-Confirm-Project-Id")] = None,
 ) -> dict[str, bool]:
+    if not confirm_project_id or not hmac.compare_digest(confirm_project_id, project_id):
+        raise _api_error(
+            412,
+            "DELETE_CONFIRMATION_REQUIRED",
+            "삭제 확인 헤더(X-Confirm-Project-Id)가 일치하지 않습니다.",
+        )
     repo = ProjectRepository(db)
     deleted = repo.delete_project(project_id, log_dir=cfg.log_dir, repos_dir=cfg.repos_dir)
     if not deleted:
@@ -174,7 +196,7 @@ def list_sources(
         {
             "source_id": s.id,
             "kind": s.kind,
-            "external_id": s.external_id,
+            "external_id": mask_sensitive_text(s.external_id),
             "validation_status": s.validation_status,
         }
         for s in rows
@@ -229,7 +251,15 @@ def create_source(
     db.add(source)
     db.flush()
 
-    for msg in parsed.messages:
+    next_seq = (
+        db.scalar(
+            select(func.coalesce(func.max(Evidence.seq), 0)).where(
+                Evidence.project_id == project_id
+            )
+        )
+        or 0
+    )
+    for offset, msg in enumerate(parsed.messages, start=1):
         db.add(
             Evidence(
                 id=uuid.uuid4().hex[:16],
@@ -237,6 +267,7 @@ def create_source(
                 source_id=source.id,
                 locator=msg.locator,
                 safe_excerpt=mask_sensitive_text(msg.text)[:400],
+                seq=next_seq + offset,
             )
         )
     db.commit()
@@ -292,12 +323,23 @@ def create_run(
     proj = db.get(Project, project_id)
     if proj is None:
         raise _api_error(404, "PROJECT_NOT_FOUND", "프로젝트를 찾을 수 없습니다.")
+    if proj.external_transfer_consent_at is None:
+        # Fail closed before any run row or LLM client exists (G-05, P1-7).
+        raise _api_error(
+            422, "OUTBOUND_BLOCKED", "외부 전송 동의가 기록되지 않은 프로젝트는 조사할 수 없습니다."
+        )
 
-    ev_rows = db.scalars(select(Evidence).where(Evidence.project_id == project_id)).all()
-    # Locators are included so extracted events can cite real evidence (TC-05a).
-    masked_excerpt = (
-        build_locator_excerpt((ev.locator, ev.safe_excerpt or "") for ev in ev_rows) or body.goal
-    )
+    counts = count_project_evidence_analysis(db, project_id)
+    windows = build_unanalyzed_locator_windows(db, project_id=project_id)
+    if counts["total_messages"] > 0 and not windows:
+        return {
+            "run_id": None,
+            "state": "nothing_to_analyze",
+            "error": "NOTHING_TO_ANALYZE",
+            "message": "미분석 근거가 없습니다. 새 로그를 제출한 뒤 다시 실행하세요.",
+            **counts,
+        }
+    masked_excerpt = windows[0].excerpt if windows else body.goal
 
     budget = ExecutionBudget(
         max_iterations=cfg.max_iterations,
@@ -331,7 +373,8 @@ def create_run(
         repo_root=Path(proj.repository_ref) if proj.source_type == "local_path" else None,
     )
     llm_ctx = LLMProjectContext(
-        is_real_project_data=False,
+        # Local projects hold user data: the outbound guard must enforce consent (G-05).
+        is_real_project_data=True,
         external_transfer_consent=proj.external_transfer_consent_at is not None,
         redaction_file=cfg.redaction_file,
     )
@@ -349,6 +392,8 @@ def create_run(
             budget=budget,
             planned_tool_calls=plan.initial_calls(),
             plan_followup=plan.followup,
+            excerpt_windows=windows if windows else None,
+            max_extraction_calls=1,
         )
     except SensitiveDataBlockedError as exc:
         # Fail closed, but report a clear error instead of an unhandled 500.

@@ -9,8 +9,21 @@ from pydantic import BaseModel
 
 from app.core.config import Settings
 from app.interfaces.llm import LLMClient, LLMRequest, LLMResponse, TokenUsage
-from app.services.gemini_client import GeminiFreeLLMClient
+from app.services.gemini_client import (
+    DailyQuotaExhaustedError,
+    GeminiFreeLLMClient,
+    GeminiResponseError,
+)
 from app.services.llm_guard import prepare_outbound_excerpt
+
+__all__ = [
+    "ContestProfileLLMDisabledError",
+    "DailyQuotaExhaustedError",
+    "GeminiResponseError",
+    "LLMProjectContext",
+    "OutboundPolicyLLMClient",
+    "build_llm_client",
+]
 
 
 class LLMProjectContext(BaseModel):
@@ -70,9 +83,14 @@ def build_llm_client(
 ) -> OutboundPolicyLLMClient:
     """Single factory for selecting llm_provider and wrapping with OutboundPolicyLLMClient."""
     if settings.profile == "contest":
-        raise ContestProfileLLMDisabledError(
-            "LLM client is disabled in contest profile (ADR-016)."
-        )
+        if not (
+            settings.contest_llm_enabled
+            and settings.llm_provider == "gemini_free"
+            and bool(settings.llm_api_key.strip())
+        ):
+            raise ContestProfileLLMDisabledError(
+                "LLM client is disabled in contest profile (ADR-016)."
+            )
 
     ctx = context or LLMProjectContext(redaction_file=settings.redaction_file)
 

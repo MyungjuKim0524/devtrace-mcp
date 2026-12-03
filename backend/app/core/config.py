@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hmac
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -11,6 +13,49 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Repository root: <repo>/backend/app/core/config.py -> parents[3]
 REPO_ROOT = Path(__file__).resolve().parents[3]
+
+_PLACEHOLDER_SECRETS = frozenset(
+    {
+        "changeme",
+        "change-me",
+        "your-key-here",
+        "your-local-api-key",
+        "replace-me",
+        "replace-with-random-key",
+        "placeholder",
+        "sk-test-placeholder",
+        "sk-test-placeholder-do-not-use-real-key",
+        "devtrace-local-key-placeholder",
+        "<set-in-env>",
+        "example-key",
+        "secret",
+        "password",
+    }
+)
+_MIN_MCP_API_KEY_LENGTH = 16
+_HTTP_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+_RESERVED_AUTH_HEADER_NAMES = frozenset(
+    {
+        "host",
+        "origin",
+        "referer",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "cookie",
+        "set-cookie",
+    }
+)
+
+
+def is_placeholder_secret(value: str) -> bool:
+    """Return True if value looks like a blank or template placeholder secret."""
+    lowered = value.strip().lower()
+    if not lowered or lowered in _PLACEHOLDER_SECRETS:
+        return True
+    if "placeholder" in lowered or "changeme" in lowered or "replace-me" in lowered:
+        return True
+    return False
 
 
 class Settings(BaseSettings):
@@ -35,6 +80,9 @@ class Settings(BaseSettings):
         description="Contest-profile bind host (ADR-016)",
     )
     contest_port: int = Field(default=8000, ge=1024, le=65535)
+    local_api_key: str = Field(default="", repr=False)
+    local_api_key_header: str = Field(default="X-DevTrace-Local-Key")
+    local_api_key_min_length: int = Field(default=16, ge=16, le=128)
     mcp_api_key: str = Field(default="", repr=False)
     mcp_api_key_header: str = Field(default="X-API-Key")
     mcp_rate_limit_per_minute: int = Field(default=60, ge=1, le=10000)
@@ -46,6 +94,27 @@ class Settings(BaseSettings):
     path_b_max_commits: int = Field(default=200, ge=1, le=10000)
     path_b_max_size_mb: int = Field(default=50, ge=1, le=500)
     path_b_timeout_seconds: int = Field(default=45, ge=5, le=300)
+    path_b_reuse_hours: int = Field(default=24, ge=1, le=168)
+    path_b_max_retained_clones: int = Field(default=20, ge=1, le=200)
+    private_log_max_chunk_chars: int = Field(default=40000, ge=1000, le=60000)
+    private_log_max_chunks: int = Field(default=20, ge=1, le=100)
+    private_log_max_messages: int = Field(default=2000, ge=1, le=20000)
+    private_project_retention_hours: int = Field(default=72, ge=1, le=720)
+    private_cleanup_interval_seconds: int = Field(default=300, ge=1, le=86400)
+    private_project_daily_limit: int = Field(default=30, ge=1, le=1000)
+    private_redact_terms_max: int = Field(default=50, ge=0, le=200)
+    contest_llm_enabled: bool = Field(
+        default=False,
+        description="Enable server LLM for contest private log investigation (ADR-020 / TC-24)",
+    )
+    contest_llm_max_extraction_calls_per_run: int = Field(default=10, ge=1, le=100)
+    contest_llm_daily_limit_global: int = Field(default=100, ge=1, le=10000)
+    contest_llm_daily_limit_per_project: int = Field(default=20, ge=1, le=1000)
+    review_statement_max_chars: int = Field(default=1000, ge=50, le=5000)
+    review_max_per_project: int = Field(default=200, ge=1, le=2000)
+    repo_doc_max_files: int = Field(default=20, ge=1, le=100)
+    repo_doc_max_bytes: int = Field(default=65536, ge=1024, le=262144)
+    repo_doc_excerpt_max_chars: int = Field(default=400, ge=100, le=2000)
     db_url: str = Field(default="sqlite:///./local_data/devtrace.db")
     log_dir: Path = Field(default=Path("logs"))
     repos_dir: Path = Field(default=Path("local_data/repos"))
@@ -75,7 +144,7 @@ class Settings(BaseSettings):
             raise ValueError("V1.0 API server must bind to 127.0.0.1 only (ADR-015).")
         return value
 
-    @field_validator("contest_host", "mcp_api_key_header")
+    @field_validator("contest_host", "mcp_api_key_header", "local_api_key_header")
     @classmethod
     def validate_non_blank_str(cls, value: str) -> str:
         """Reject empty or whitespace-only contest host / API key header names."""
@@ -84,11 +153,48 @@ class Settings(BaseSettings):
             raise ValueError("Setting must not be blank.")
         return stripped
 
+    @field_validator("mcp_api_key_header", "local_api_key_header")
+    @classmethod
+    def validate_auth_header_name(cls, value: str) -> str:
+        """Require a real, non-reserved HTTP field name for credential headers."""
+        if not _HTTP_HEADER_NAME_RE.fullmatch(value):
+            raise ValueError("Authentication header name is not a valid HTTP field name.")
+        if value.lower() in _RESERVED_AUTH_HEADER_NAMES:
+            raise ValueError("Authentication header name is reserved.")
+        return value
+
     @model_validator(mode="after")
-    def validate_contest_profile_requirements(self) -> Settings:
-        """Refuse contest startup when DEVTRACE_MCP_API_KEY is unset or blank (ADR-016)."""
-        if self.profile == "contest" and not self.mcp_api_key.strip():
-            raise ValueError("contest profile requires a non-empty DEVTRACE_MCP_API_KEY.")
+    def validate_profile_requirements(self) -> Settings:
+        """Enforce required auth keys per profile and forbid key reuse across profiles."""
+        if self.profile == "contest":
+            mcp_key = self.mcp_api_key.strip()
+            # Public endpoint: same floor as the local key (16 chars, no template values).
+            if (
+                not mcp_key
+                or len(mcp_key) < _MIN_MCP_API_KEY_LENGTH
+                or is_placeholder_secret(mcp_key)
+            ):
+                raise ValueError(
+                    "contest profile requires a non-placeholder DEVTRACE_MCP_API_KEY "
+                    f"of at least {_MIN_MCP_API_KEY_LENGTH} characters."
+                )
+        if self.profile == "local":
+            local_key = self.local_api_key.strip()
+            if (
+                not local_key
+                or len(local_key) < self.local_api_key_min_length
+                or is_placeholder_secret(local_key)
+            ):
+                raise ValueError(
+                    "local profile requires a non-placeholder DEVTRACE_LOCAL_API_KEY "
+                    f"of at least {self.local_api_key_min_length} characters."
+                )
+        if (
+            self.local_api_key.strip()
+            and self.mcp_api_key.strip()
+            and hmac.compare_digest(self.local_api_key.strip(), self.mcp_api_key.strip())
+        ):
+            raise ValueError("DEVTRACE_LOCAL_API_KEY must not match DEVTRACE_MCP_API_KEY.")
         return self
 
     @property

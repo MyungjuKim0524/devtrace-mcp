@@ -24,6 +24,7 @@ class ReportClaimItem(BaseModel):
     actor: str = "UNKNOWN"
     verification_status: str
     uncertainty_reason: str | None = None
+    created_run_id: str | None = None
     evidence_ids: list[str] = Field(default_factory=list)
 
 
@@ -80,6 +81,7 @@ def build_project_report(session: Session, project_id: str) -> ProjectReport | N
             statement=clm.statement,
             verification_status=clm.verification_status,
             uncertainty_reason=clm.uncertainty_reason,
+            created_run_id=clm.created_run_id,
             evidence_ids=ev_ids_by_claim.get(clm.id, []),
         )
         claims.append(item)

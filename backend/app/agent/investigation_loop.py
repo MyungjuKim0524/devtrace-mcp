@@ -9,12 +9,19 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from app.agent.event_extractor import ExtractedEvent, extract_events_structured
+from app.agent.event_extractor import (
+    EventExtractionError,
+    ExtractedEvent,
+    extract_events_structured,
+)
 from app.agent.harness import BudgetTracker, ExecutionBudget, RunState, transition_state
 from app.agent.semantic_verifier import SemanticVerificationOutput, verify_claim_semantics
 from app.interfaces.llm import LLMClient
 from app.interfaces.tool import ToolCallResult
 from app.interfaces.trace import TraceBudgetSnapshot, TraceEvent, TraceSink
+from app.services.llm_factory import DailyQuotaExhaustedError, GeminiResponseError
+from app.services.llm_guard import SensitiveDataBlockedError
+from app.services.run_persistence import ExcerptWindow
 from app.tools.registry import ToolRegistry
 from app.tools.scope_guard import ToolScopeContext
 
@@ -30,6 +37,14 @@ class InvestigationResult(BaseModel):
     verification: SemanticVerificationOutput | None = None
     iterations_used: int = 0
     tool_calls_used: int = 0
+    total_windows: int = 0
+    analyzed_windows: int = 0
+    failed_windows: int = 0
+    skipped_windows: int = 0
+    skipped_messages: int = 0
+    skipped_reason: str | None = None
+    analysis_status_label: str = "전체 분석 완료"
+    succeeded_evidence_ids: list[str] = Field(default_factory=list)
 
 
 def run_investigation(
@@ -44,6 +59,9 @@ def run_investigation(
     planned_tool_calls: list[tuple[str, dict[str, Any]]] | None = None,
     plan_followup: PlanFollowup | None = None,
     has_conflict: bool = False,
+    excerpt_windows: list[ExcerptWindow] | None = None,
+    max_extraction_calls: int = 1,
+    before_extraction_call: Callable[[], str | None] | None = None,
 ) -> InvestigationResult:
     """Execute bounded dynamic investigation loop with TraceSink and abstention."""
     run_id = run_id or f"run-{uuid.uuid4().hex[:10]}"
@@ -132,15 +150,147 @@ def run_investigation(
             tool_calls_used=tracker.tool_calls,
         )
 
-    tracker.iterations += 1
-    extracted = extract_events_structured(llm_client, masked_excerpt=masked_log_excerpt)
+    if excerpt_windows is None:
+        windows = (
+            [ExcerptWindow(excerpt=masked_log_excerpt, message_count=1)]
+            if masked_log_excerpt
+            else []
+        )
+    else:
+        windows = excerpt_windows
+
+    total_windows = len(windows)
+    analyzed_windows = 0
+    failed_windows = 0
+    skipped_windows = 0
+    skipped_messages = 0
+    skipped_reason: str | None = None
+    merged_events: list[ExtractedEvent] = []
+    succeeded_evidence_ids: list[str] = []
+
+    for idx, win in enumerate(windows):
+        if analyzed_windows + failed_windows >= max_extraction_calls:
+            skipped_windows = total_windows - idx
+            skipped_messages = sum(w.message_count for w in windows[idx:])
+            skipped_reason = (
+                f"실행당 최대 추출 호출 상한({max_extraction_calls}회)에 도달해 "
+                "남은 창을 건너뛰었습니다."
+            )
+            trace_sink.emit(
+                TraceEvent(
+                    trace_id=run_id,
+                    span_id=f"sp-{uuid.uuid4().hex[:8]}",
+                    project_id=ctx.project_id,
+                    step="llm_call",
+                    result_status="budget_stop",
+                    budget=_snapshot(),
+                    error_code="MAX_EXTRACTION_CALLS_REACHED",
+                )
+            )
+            break
+
+        if before_extraction_call is not None:
+            quota_reason = before_extraction_call()
+            if quota_reason is not None:
+                skipped_windows = total_windows - idx
+                skipped_messages = sum(w.message_count for w in windows[idx:])
+                skipped_reason = quota_reason
+                trace_sink.emit(
+                    TraceEvent(
+                        trace_id=run_id,
+                        span_id=f"sp-{uuid.uuid4().hex[:8]}",
+                        project_id=ctx.project_id,
+                        step="llm_call",
+                        result_status="budget_stop",
+                        budget=_snapshot(),
+                        error_code="DAILY_LIMIT_EXCEEDED",
+                    )
+                )
+                break
+
+        tracker.iterations += 1
+        try:
+            extracted = extract_events_structured(llm_client, masked_excerpt=win.excerpt)
+            merged_events.extend(extracted.events)
+            succeeded_evidence_ids.extend(win.evidence_ids)
+            analyzed_windows += 1
+        except DailyQuotaExhaustedError:
+            skipped_windows = total_windows - idx
+            skipped_messages = sum(w.message_count for w in windows[idx:])
+            skipped_reason = "외부 LLM 일일 무료 할당량이 소진되어 남은 창을 건너뛰었습니다."
+            trace_sink.emit(
+                TraceEvent(
+                    trace_id=run_id,
+                    span_id=f"sp-{uuid.uuid4().hex[:8]}",
+                    project_id=ctx.project_id,
+                    step="llm_call",
+                    result_status="budget_stop",
+                    budget=_snapshot(),
+                    error_code="DAILY_QUOTA_EXHAUSTED",
+                )
+            )
+            break
+        except SensitiveDataBlockedError:
+            raise
+        except (EventExtractionError, GeminiResponseError, TimeoutError) as exc:
+            failed_windows += 1
+            err_code = getattr(exc, "error_code", type(exc).__name__)
+            trace_sink.emit(
+                TraceEvent(
+                    trace_id=run_id,
+                    span_id=f"sp-{uuid.uuid4().hex[:8]}",
+                    project_id=ctx.project_id,
+                    step="llm_call",
+                    result_status="error",
+                    budget=_snapshot(),
+                    error_code=str(err_code)[:64],
+                )
+            )
+            continue
+
+    if total_windows > 0 and analyzed_windows == 0 and failed_windows > 0:
+        state = transition_state(state, "failed")
+        trace_sink.emit(
+            TraceEvent(
+                trace_id=run_id,
+                span_id=f"sp-{uuid.uuid4().hex[:8]}",
+                project_id=ctx.project_id,
+                step="terminate",
+                result_status="error",
+                budget=_snapshot(),
+                error_code="ALL_WINDOWS_FAILED",
+            )
+        )
+        return InvestigationResult(
+            run_id=run_id,
+            state=state,
+            termination_reason="all_windows_failed",
+            events=[],
+            verification=None,
+            iterations_used=tracker.iterations,
+            tool_calls_used=tracker.tool_calls,
+            total_windows=total_windows,
+            analyzed_windows=analyzed_windows,
+            failed_windows=failed_windows,
+            skipped_windows=skipped_windows,
+            skipped_messages=skipped_messages,
+            skipped_reason=skipped_reason,
+            analysis_status_label="실패",
+        )
 
     state = transition_state(state, "verifying")
     verification = verify_claim_semantics(
-        events=extracted.events,
+        events=merged_events,
         has_code_or_test_evidence=has_code_evidence,
         has_conflict=has_conflict,
     )
+
+    if total_windows == 0:
+        analysis_status_label = "분석 대상 로그 없음"
+    elif skipped_windows > 0 or failed_windows > 0:
+        analysis_status_label = "부분 분석 완료 (미분석 구간 있음)"
+    else:
+        analysis_status_label = "전체 분석 완료"
 
     if verification.verification_status == "UNDETERMINED":
         state = transition_state(state, "awaiting_review")
@@ -163,8 +313,16 @@ def run_investigation(
         run_id=run_id,
         state=state,
         termination_reason=termination,
-        events=extracted.events,
+        events=merged_events,
         verification=verification,
         iterations_used=tracker.iterations,
         tool_calls_used=tracker.tool_calls,
+        total_windows=total_windows,
+        analyzed_windows=analyzed_windows,
+        failed_windows=failed_windows,
+        skipped_windows=skipped_windows,
+        skipped_messages=skipped_messages,
+        skipped_reason=skipped_reason,
+        analysis_status_label=analysis_status_label,
+        succeeded_evidence_ids=succeeded_evidence_ids,
     )

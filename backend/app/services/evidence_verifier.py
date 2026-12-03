@@ -51,8 +51,11 @@ def verify_evidence_references(
             rejected.append(eid)
             continue
         ev, src = pair
-        # For commit/code sources, version must match baseline_commit
-        if src.kind in {"git_code", "git_commit"} and src.version != baseline_commit:
+        # For commit/code/repo-doc sources, version must match baseline_commit
+        if (
+            src.kind in {"git_code", "git_commit", "repo_document", "repo_instruction"}
+            and src.version != baseline_commit
+        ):
             rejected.append(eid)
             continue
         verified.append(ev.id)

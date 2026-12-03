@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import functools
+import logging
+import uuid
+from collections.abc import Callable
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -9,19 +13,63 @@ from mcp.server.transport_security import TransportSecuritySettings
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
+from app.services.contest_investigation import (
+    get_investigation_status_service,
+    start_log_investigation_service,
+)
 from app.services.contest_mcp_tools import (
     get_contribution_report_service,
     get_decision_trace_service,
     get_evidence_service,
+    get_learning_question_service,
     get_project_structure_service,
     list_demo_projects_service,
     search_evidence_service,
+    submit_review_service,
     verify_claim_service,
+)
+from app.services.contest_private_logs import (
+    create_private_project_service,
+    delete_private_project_service,
+    submit_session_log_service,
 )
 from app.services.contest_repo_b import (
     get_registration_status_service,
     register_public_repo_service,
 )
+
+_logger = logging.getLogger(__name__)
+
+_INTERNAL_ERROR_MESSAGE = "요청을 처리하지 못했습니다. 잠시 후 다시 시도하세요."
+
+
+def _safe_tool(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """Return a safe error envelope instead of raw exception text.
+
+    FastMCP otherwise sends ``str(exc)`` to the client, which can include SQL statements,
+    bound parameters (log excerpts, token hashes) or server paths. Only the exception class
+    and a reference id are logged; the client gets the reference id to report.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - boundary: never leak internals to clients
+            ref = uuid.uuid4().hex[:12]
+            _logger.warning(
+                "Contest tool %s failed unexpectedly: %s (ref=%s)",
+                fn.__name__,
+                type(exc).__name__,
+                ref,
+            )
+            return {
+                "error": "INTERNAL_ERROR",
+                "message": _INTERNAL_ERROR_MESSAGE,
+                "request_id": ref,
+            }
+
+    return wrapper
 
 
 def create_contest_mcp_server(
@@ -38,11 +86,14 @@ def create_contest_mcp_server(
     )
 
     @mcp.tool()
+    @_safe_tool
     def list_demo_projects(
         cursor: str | None = None,
         limit: int | None = None,
     ) -> dict[str, Any]:
-        """조회 가능한 시연 및 공개 저장소 프로젝트 목록을 페이지 단위로 반환합니다.
+        """시연 프로젝트 목록을 페이지 단위로 반환합니다.
+
+        경로 B 등록·비공개 프로젝트는 나열하지 않으며, 받은 project_id로 직접 조회합니다.
 
         예시: list_demo_projects(limit=10)
         """
@@ -50,10 +101,12 @@ def create_contest_mcp_server(
             return list_demo_projects_service(db, settings, cursor=cursor, limit=limit)
 
     @mcp.tool()
+    @_safe_tool
     def get_contribution_report(
         project_id: str,
         cursor: str | None = None,
         limit: int | None = None,
+        project_token: str | None = None,
     ) -> dict[str, Any]:
         """프로젝트의 사건·결정·주장 요약과 검증 상태별 개수를 페이지 단위로 반환합니다.
 
@@ -61,16 +114,23 @@ def create_contest_mcp_server(
         """
         with session_factory() as db:
             return get_contribution_report_service(
-                db, settings, project_id=project_id, cursor=cursor, limit=limit
+                db,
+                settings,
+                project_id=project_id,
+                cursor=cursor,
+                limit=limit,
+                project_token=project_token,
             )
 
     @mcp.tool()
+    @_safe_tool
     def search_evidence(
         project_id: str,
         query: str = "",
         source_kind: str | None = None,
         cursor: str | None = None,
         limit: int | None = None,
+        project_token: str | None = None,
     ) -> dict[str, Any]:
         """프로젝트 내부에서 질의어와 일치하는 근거 목록(locator 포함)을 검색합니다.
 
@@ -85,12 +145,15 @@ def create_contest_mcp_server(
                 source_kind=source_kind,
                 cursor=cursor,
                 limit=limit,
+                project_token=project_token,
             )
 
     @mcp.tool()
+    @_safe_tool
     def get_evidence(
         project_id: str,
         evidence_id: str,
+        project_token: str | None = None,
     ) -> dict[str, Any]:
         """근거 1건의 안전한 발췌(safe_excerpt)와 출처 메타데이터를 반환합니다.
 
@@ -98,13 +161,19 @@ def create_contest_mcp_server(
         """
         with session_factory() as db:
             return get_evidence_service(
-                db, settings, project_id=project_id, evidence_id=evidence_id
+                db,
+                settings,
+                project_id=project_id,
+                evidence_id=evidence_id,
+                project_token=project_token,
             )
 
     @mcp.tool()
+    @_safe_tool
     def get_decision_trace(
         project_id: str,
         decision_id: str,
+        project_token: str | None = None,
     ) -> dict[str, Any]:
         """결정 1건의 문제·대안·제약·결정 내용과 연결된 사건 이력을 반환합니다.
 
@@ -112,15 +181,22 @@ def create_contest_mcp_server(
         """
         with session_factory() as db:
             return get_decision_trace_service(
-                db, settings, project_id=project_id, decision_id=decision_id
+                db,
+                settings,
+                project_id=project_id,
+                decision_id=decision_id,
+                project_token=project_token,
             )
 
     @mcp.tool()
+    @_safe_tool
     def verify_claim(
         project_id: str,
         statement: str,
         evidence_ids: list[str],
         claimed_status: str,
+        project_token: str | None = None,
+        claim_id: str | None = None,
     ) -> dict[str, Any]:
         """주장에 인용된 근거 ID 존재·동일 프로젝트·기준 커밋·상태 정합성을 검증합니다.
 
@@ -135,20 +211,54 @@ def create_contest_mcp_server(
                 statement=statement,
                 evidence_ids=evidence_ids,
                 claimed_status=claimed_status,
+                project_token=project_token,
+                claim_id=claim_id,
             )
 
     @mcp.tool()
+    @_safe_tool
     def get_project_structure(
         project_id: str,
+        project_token: str | None = None,
     ) -> dict[str, Any]:
         """Git 트리(또는 근거 locator) 기반의 결정적 디렉터리·설정·진입점 요약을 반환합니다.
 
         예시: get_project_structure(project_id="demo-proj-1")
         """
         with session_factory() as db:
-            return get_project_structure_service(db, settings, project_id=project_id)
+            return get_project_structure_service(
+                db, settings, project_id=project_id, project_token=project_token
+            )
 
     @mcp.tool()
+    @_safe_tool
+    def get_learning_question(
+        project_id: str,
+        level: str | None = None,
+        cursor: str | None = None,
+        limit: int | None = None,
+        project_token: str | None = None,
+    ) -> dict[str, Any]:
+        """프로젝트 근거(사건·결정·구조)에 기반한 L1~L5 소크라테스 학습 질문 소재를 반환합니다.
+
+        level: L1 서비스, L2 아키텍처, L3 워크플로우, L4 구현, L5 응용(결정 트레이드오프).
+        질문을 먼저 하고 사용자 설명을 들은 뒤에만 reference·grounding 근거와 대조하세요.
+        서버는 답변을 평가·저장하지 않으며 점수·%를 쓰지 않습니다.
+        예시: get_learning_question(project_id="demo-proj-1", level="L5")
+        """
+        with session_factory() as db:
+            return get_learning_question_service(
+                db,
+                settings,
+                project_id=project_id,
+                level=level,
+                cursor=cursor,
+                limit=limit,
+                project_token=project_token,
+            )
+
+    @mcp.tool()
+    @_safe_tool
     def register_public_repo(
         repository_url: str,
         project_name: str | None = None,
@@ -167,6 +277,7 @@ def create_contest_mcp_server(
         )
 
     @mcp.tool()
+    @_safe_tool
     def get_registration_status(
         job_id: str,
     ) -> dict[str, Any]:
@@ -176,5 +287,145 @@ def create_contest_mcp_server(
         """
         with session_factory() as db:
             return get_registration_status_service(db, settings, job_id=job_id)
+
+    @mcp.tool()
+    @_safe_tool
+    def create_private_project(
+        name: str,
+        consent_to_external_llm: bool,
+        repository_url: str | None = None,
+    ) -> dict[str, Any]:
+        """비공개 프로젝트를 생성하고 1회용 project_token을 반환합니다.
+
+        외부 모델 전송 동의(consent_to_external_llm=True)가 필수이며,
+        로그는 마스킹된 근거로만 저장되고 원문은 보관하지 않습니다.
+        예시: create_private_project(name="my-session", consent_to_external_llm=True)
+        """
+        with session_factory() as db:
+            return create_private_project_service(
+                db,
+                settings,
+                name=name,
+                consent_to_external_llm=consent_to_external_llm,
+                repository_url=repository_url,
+            )
+
+    @mcp.tool()
+    @_safe_tool
+    def submit_session_log(
+        project_id: str,
+        project_token: str,
+        content: str,
+        log_format: str = "claude_code_jsonl",
+        redact_terms: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """비공개 프로젝트에 대화 로그 조각을 마스킹된 근거로 저장합니다(원문·가릴 단어 미보관).
+
+        log_format: claude_code_jsonl 또는 plain_text.
+        예시: submit_session_log(project_id="prv-...", project_token="dtp_...", content="...")
+        """
+        with session_factory() as db:
+            return submit_session_log_service(
+                db,
+                settings,
+                project_id=project_id,
+                project_token=project_token,
+                content=content,
+                log_format=log_format,
+                redact_terms=redact_terms,
+            )
+
+    @mcp.tool()
+    @_safe_tool
+    def delete_private_project(
+        project_id: str,
+        project_token: str,
+    ) -> dict[str, Any]:
+        """비공개 프로젝트와 모든 파생 근거·기록을 즉시 하드 삭제합니다.
+
+        예시: delete_private_project(project_id="prv-...", project_token="dtp_...")
+        """
+        with session_factory() as db:
+            return delete_private_project_service(
+                db,
+                settings,
+                project_id=project_id,
+                project_token=project_token,
+            )
+
+    @mcp.tool()
+    @_safe_tool
+    def start_log_investigation(
+        project_id: str,
+        project_token: str,
+        goal: str = "대화 로그 기반 개발 의사결정·사건 조사",
+    ) -> dict[str, Any]:
+        """비공개 프로젝트의 마스킹된 대화 로그를 창 단위로 분석하는 비동기 조사를 시작합니다.
+
+        기능 스위치와 일일 상한, 외부 모델 전송 동의가 충족된 비공개 프로젝트에서만 실행되며
+        작업 ID를 즉시 반환합니다.
+        예시: start_log_investigation(
+        project_id="prv-...", project_token="dtp_...", goal="인증 방식 결정 조사")
+        """
+        return start_log_investigation_service(
+            session_factory,
+            settings,
+            project_id=project_id,
+            project_token=project_token,
+            goal=goal,
+            run_async=True,
+        )
+
+    @mcp.tool()
+    @_safe_tool
+    def get_investigation_status(
+        project_id: str,
+        project_token: str,
+        job_id: str,
+    ) -> dict[str, Any]:
+        """비공개 프로젝트의 서버 LLM 조사 작업 상태와 분석·미분석 창 집계를 조회합니다.
+
+        미분석 창·메시지가 있는 경우 '사건 없음'이 아니라 미분석 구간 사유를 함께 반환합니다.
+        예시: get_investigation_status(
+        project_id="prv-...", project_token="dtp_...", job_id="inv-...")
+        """
+        with session_factory() as db:
+            return get_investigation_status_service(
+                db,
+                settings,
+                project_id=project_id,
+                project_token=project_token,
+                job_id=job_id,
+            )
+
+    @mcp.tool()
+    @_safe_tool
+    def submit_review(
+        project_id: str,
+        target_kind: str,
+        target_id: str,
+        action: str,
+        user_statement: str,
+        project_token: str | None = None,
+    ) -> dict[str, Any]:
+        """주장(claim) 또는 사건(event)에 대한 사용자 확인·보류 리뷰(USER_STATEMENT)를 저장합니다.
+
+        사용자 진술은 원 근거와 분리 저장되며 주장의 검증 상태를 변경하지 않습니다.
+        비공개 로그 프로젝트(project_token 필수)에서만 동작하며, 시연·공개 저장소(경로 B)
+        프로젝트는 거절됩니다.
+        예시: submit_review(project_id="prv-...", project_token="dtp_...",
+        target_kind="claim", target_id="clm-1", action="confirm", user_statement="직접 확인함")
+        """
+        with session_factory() as db:
+            return submit_review_service(
+                db,
+                settings,
+                project_id=project_id,
+                target_kind=target_kind,
+                target_id=target_id,
+                action=action,
+                user_statement=user_statement,
+                project_token=project_token,
+            )
 
     return mcp

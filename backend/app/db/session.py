@@ -8,8 +8,8 @@ from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
 
-def create_db_engine(db_url: str) -> Engine:
-    """Create SQLAlchemy engine and enforce PRAGMA foreign_keys=ON & journal_mode=WAL on SQLite."""
+def create_db_engine(db_url: str, *, secure_delete: bool = False) -> Engine:
+    """Create SQLAlchemy engine and enforce SQLite PRAGMAs (ADR-006; secure_delete in contest)."""
     connect_args: dict[str, Any] = {}
     if db_url.startswith("sqlite"):
         connect_args["check_same_thread"] = False
@@ -23,6 +23,8 @@ def create_db_engine(db_url: str) -> Engine:
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON;")
             cursor.execute("PRAGMA journal_mode=WAL;")
+            if secure_delete:
+                cursor.execute("PRAGMA secure_delete=ON;")
             cursor.close()
 
     return engine

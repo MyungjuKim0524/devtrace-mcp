@@ -37,6 +37,16 @@ def run_migrations_offline() -> None:
 def run_migrations_online() -> None:
     connectable = create_db_engine(_resolved_url())
     with connectable.connect() as connection:
+        # SQLite batch migrations rebuild a table (create copy, DROP old, rename). With
+        # foreign_keys=ON (set by create_db_engine), DROP TABLE runs an implicit DELETE that
+        # fires ON DELETE CASCADE and wipes rows pointing at the table (event_evidence,
+        # claim_evidence, reviews). Disable enforcement while migrating, then verify.
+        # The PRAGMA must run outside a transaction, so it is the first statement here.
+        is_sqlite = connection.dialect.name == "sqlite"
+        if is_sqlite:
+            connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            # End SQLAlchemy's autobegun transaction so Alembic owns (and commits) its own.
+            connection.commit()
         context.configure(
             connection=connection,
             target_metadata=target_metadata,
@@ -44,6 +54,13 @@ def run_migrations_online() -> None:
         )
         with context.begin_transaction():
             context.run_migrations()
+        if is_sqlite:
+            violations = connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+            if violations:
+                raise RuntimeError(
+                    f"Foreign key check failed after migration ({len(violations)} rows)."
+                )
 
 
 if context.is_offline_mode():

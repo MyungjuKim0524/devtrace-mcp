@@ -8,6 +8,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from app.security.masking import mask_sensitive_text
+
 _ALLOWED_SUBCOMMANDS = frozenset({"rev-parse", "cat-file", "ls-tree", "show", "log", "diff"})
 _NONEXISTENT_HOOKS_PATH = "__devtrace_disabled_hooks__"
 _PUBLIC_GITHUB_URL_RE = re.compile(
@@ -42,9 +44,22 @@ def build_git_command(repo_root: Path, subcommand: str, args: list[str]) -> list
     ]
 
 
+_SECRET_ENV_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
+
+
+def _is_secret_env_name(name: str) -> bool:
+    upper = name.upper()
+    return upper.startswith("DEVTRACE_") or any(m in upper for m in _SECRET_ENV_MARKERS)
+
+
 def build_git_env() -> dict[str, str]:
-    """Return environment with read-only non-interactive Git flags."""
-    env = os.environ.copy()
+    """Return environment with read-only non-interactive Git flags.
+
+    Application secrets (DEVTRACE_*, *KEY*, *TOKEN*, ...) are not passed to Git, which
+    processes untrusted repositories; the system-wide Git config is ignored as well.
+    """
+    env = {k: v for k, v in os.environ.items() if not _is_secret_env_name(k)}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_PAGER"] = "cat"
@@ -72,7 +87,10 @@ def run_git(
         check=False,
     )
     if proc.returncode != 0:
-        err_msg = (proc.stderr or "git command failed").strip()[:200]
+        raw_err = (proc.stderr or "git command failed").strip()
+        resolved_str = str(repo_root.resolve())
+        sanitized = raw_err.replace(resolved_str, "[REPO]").replace(repo_root.as_posix(), "[REPO]")
+        err_msg = mask_sensitive_text(sanitized)[:200]
         raise GitRunnerError(f"Git {subcommand} failed: {err_msg}")
     return proc.stdout
 
@@ -137,7 +155,12 @@ def clone_public_github_repo(
         if proc.returncode != 0:
             raise GitRunnerError("Git clone failed for public repository.")
 
-        total_bytes = sum(p.stat().st_size for p in resolved_target.rglob("*") if p.is_file())
+        # lstat/no-follow: a checked-out symlink must not count (or probe) files outside.
+        total_bytes = sum(
+            p.lstat().st_size
+            for p in resolved_target.rglob("*")
+            if not p.is_symlink() and p.is_file()
+        )
         if total_bytes > max_size_mb * 1024 * 1024:
             raise GitRunnerError(f"Cloned repository exceeds {max_size_mb}MB limit.")
     except (subprocess.TimeoutExpired, GitRunnerError) as exc:

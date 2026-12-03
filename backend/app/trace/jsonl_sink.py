@@ -53,9 +53,7 @@ class JsonlTraceSink:
             self.write_failures += 1
             if not self._warned_once:
                 self._warned_once = True
-                _logger.warning(
-                    "TraceSink write failed (%s): %s", type(exc).__name__, str(exc)[:120]
-                )
+                _logger.warning("TraceSink write failed (%s)", type(exc).__name__)
                 print(
                     f"[WARN] TraceSink write failed ({type(exc).__name__})",
                     file=sys.stderr,
