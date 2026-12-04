@@ -20,6 +20,8 @@ from app.db.models import (
 
 class ReportClaimItem(BaseModel):
     claim_id: str
+    claim_kind: str = "summary"
+    decision_id: str | None = None
     statement: str
     actor: str = "UNKNOWN"
     verification_status: str
@@ -78,6 +80,8 @@ def build_project_report(session: Session, project_id: str) -> ProjectReport | N
     for clm in claim_rows:
         item = ReportClaimItem(
             claim_id=clm.id,
+            claim_kind="decision" if clm.decision_id else "summary",
+            decision_id=clm.decision_id,
             statement=clm.statement,
             verification_status=clm.verification_status,
             uncertainty_reason=clm.uncertainty_reason,
@@ -107,6 +111,9 @@ def build_project_report(session: Session, project_id: str) -> ProjectReport | N
                 "actor": e.actor,
                 "action": e.action,
                 "summary": e.summary,
+                "source_origin": e.source_origin,
+                "window_id": e.window_id,
+                "attempt_count": e.attempt_count,
             }
             for e in ev_rows
         ],

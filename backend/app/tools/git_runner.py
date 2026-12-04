@@ -10,7 +10,12 @@ from pathlib import Path
 
 from app.security.masking import mask_sensitive_text
 
-_ALLOWED_SUBCOMMANDS = frozenset({"rev-parse", "cat-file", "ls-tree", "show", "log", "diff"})
+# Read-only subcommands only. "rev-list" is needed by path B registration for the commit-count
+# limit check (contest_repo_b: rev-list --count HEAD); its absence made every real path B
+# registration fail with ANALYSIS_FAILED (TC-14).
+_ALLOWED_SUBCOMMANDS = frozenset(
+    {"rev-parse", "rev-list", "cat-file", "ls-tree", "show", "log", "diff"}
+)
 _NONEXISTENT_HOOKS_PATH = "__devtrace_disabled_hooks__"
 _PUBLIC_GITHUB_URL_RE = re.compile(
     r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?$"

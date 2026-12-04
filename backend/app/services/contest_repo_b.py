@@ -865,6 +865,44 @@ def register_public_repo_service(
     )
 
 
+def resolve_private_project_repo_context(
+    db: Session,
+    settings: Settings,
+    project: Project,
+) -> tuple[Path | None, list[str]]:
+    """Return (repo_root, allowed_scope) if a private project has a valid linked Path B clone."""
+    if not project.repository_ref or not project.repository_ref.startswith("https://github.com/"):
+        return None, []
+    if not project.baseline_commit or project.baseline_commit == "0" * 40:
+        return None, []
+    repos_dir = settings.repos_dir
+    if not repos_dir.exists() or repos_dir.is_symlink() or not repos_dir.is_dir():
+        return None, []
+
+    repo_key = _normalize_github_repo_key(project.repository_ref)
+    if repo_key is None:
+        return None, []
+
+    jobs = db.scalars(
+        select(RegistrationJob)
+        .where(
+            RegistrationJob.status == "COMPLETED",
+            RegistrationJob.project_id.is_not(None),
+        )
+        .order_by(RegistrationJob.updated_at.desc(), RegistrationJob.created_at.desc())
+    ).all()
+    repos_resolved = repos_dir.resolve()
+    for job in jobs:
+        if _normalize_github_repo_key(job.repository_url) != repo_key:
+            continue
+        if job.project_id is None or not _PATH_B_DIR_RE.fullmatch(job.project_id):
+            continue
+        candidate = repos_resolved / job.project_id
+        if _is_safe_path_b_clone_dir(repos_resolved, candidate):
+            return candidate, list(project.allowed_scope or [])
+    return None, []
+
+
 def get_registration_status_service(
     db: Session,
     settings: Settings,

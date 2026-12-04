@@ -22,6 +22,7 @@ from app.interfaces.llm import LLMClient
 from app.security.masking import mask_sensitive_text
 from app.services.contest_mcp_tools import resolve_accessible_project
 from app.services.contest_private_logs import cleanup_expired_private_projects
+from app.services.contest_repo_b import resolve_private_project_repo_context
 from app.services.llm_factory import (
     ContestProfileLLMDisabledError,
     LLMProjectContext,
@@ -347,12 +348,15 @@ def process_investigation_job(
                     "analysis_status_label": result.analysis_status_label,
                 }
             else:
+                repo_root, allowed_scope = resolve_private_project_repo_context(db, settings, proj)
                 outcome = persist_investigation_outcome(
                     db,
                     project_id=proj.id,
                     baseline_commit=proj.baseline_commit,
                     goal=job.goal,
                     result=result,
+                    repo_root=repo_root,
+                    allowed_scope=allowed_scope,
                 )
                 db.flush()
                 ev_counts = count_project_evidence_analysis(db, proj.id)

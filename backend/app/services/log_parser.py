@@ -17,6 +17,14 @@ class LogParseError(ValueError):
     """Raised when a JSONL log line cannot be parsed or lacks required structure."""
 
 
+def normalize_speaker_role(role: str | None) -> str:
+    """Normalize parsed log speaker role to user | assistant | unknown (TC-34)."""
+    normalized = (role or "").strip().lower()
+    if normalized in {"user", "assistant"}:
+        return normalized
+    return "unknown"
+
+
 class ParsedLogMessage(BaseModel):
     message_id: str
     role: str

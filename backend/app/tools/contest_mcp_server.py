@@ -13,6 +13,11 @@ from mcp.server.transport_security import TransportSecuritySettings
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
+from app.services.contest_builder_extraction import (
+    finalize_builder_extraction_service,
+    get_log_window_service,
+    submit_extracted_events_service,
+)
 from app.services.contest_investigation import (
     get_investigation_status_service,
     start_log_investigation_service,
@@ -197,11 +202,13 @@ def create_contest_mcp_server(
         claimed_status: str,
         project_token: str | None = None,
         claim_id: str | None = None,
+        support_quotes: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
-        """주장에 인용된 근거 ID 존재·동일 프로젝트·기준 커밋·상태 정합성을 검증합니다.
+        """주장에 인용된 근거 ID 존재·동일 프로젝트·기준 커밋·상태 정합성·원문 인용을 검증합니다.
 
         예시: verify_claim(project_id="demo-proj-1", statement="Bearer 도입",
-        evidence_ids=["ev-1"], claimed_status="DIRECT_OBSERVED")
+        evidence_ids=["ev-1"], claimed_status="DIRECT_OBSERVED",
+        support_quotes=[{"evidence_id": "ev-1", "quote": "Bearer middleware"}])
         """
         with session_factory() as db:
             return verify_claim_service(
@@ -213,6 +220,7 @@ def create_contest_mcp_server(
                 claimed_status=claimed_status,
                 project_token=project_token,
                 claim_id=claim_id,
+                support_quotes=support_quotes,
             )
 
     @mcp.tool()
@@ -359,14 +367,30 @@ def create_contest_mcp_server(
         project_id: str,
         project_token: str,
         goal: str = "대화 로그 기반 개발 의사결정·사건 조사",
+        mode: str = "server_llm",
     ) -> dict[str, Any]:
-        """비공개 프로젝트의 마스킹된 대화 로그를 창 단위로 분석하는 비동기 조사를 시작합니다.
+        """비공개 프로젝트의 대화 로그 조사를 실행하거나 빌더 추출 결과를 최종 판정합니다.
 
-        기능 스위치와 일일 상한, 외부 모델 전송 동의가 충족된 비공개 프로젝트에서만 실행되며
-        작업 ID를 즉시 반환합니다.
+        mode="finalize_builder_extraction"이면 제출된 창 사건으로 결정·주장 판정을 수행하고,
+        mode="server_llm"(기본)이면 서버 LLM 비동기 조사를 접수합니다(ADR-022로 기본 비활성).
         예시: start_log_investigation(
-        project_id="prv-...", project_token="dtp_...", goal="인증 방식 결정 조사")
+        project_id="prv-...", project_token="dtp_...", mode="finalize_builder_extraction")
         """
+        if mode == "finalize_builder_extraction":
+            with session_factory() as db:
+                return finalize_builder_extraction_service(
+                    db,
+                    settings,
+                    project_id=project_id,
+                    project_token=project_token,
+                    goal=goal,
+                )
+        if mode != "server_llm":
+            return {
+                "accepted": False,
+                "error": "INVALID_MODE",
+                "message": "mode는 server_llm 또는 finalize_builder_extraction만 허용됩니다.",
+            }
         return start_log_investigation_service(
             session_factory,
             settings,
@@ -425,6 +449,52 @@ def create_contest_mcp_server(
                 target_id=target_id,
                 action=action,
                 user_statement=user_statement,
+                project_token=project_token,
+            )
+
+    @mcp.tool()
+    @_safe_tool
+    def get_log_window(
+        project_id: str,
+        project_token: str | None = None,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """비공개 프로젝트의 미분석 로그 창을 블라인드 추출 기준(rubric)과 함께 발급합니다.
+
+        예시: get_log_window(project_id="prv-...", project_token="dtp_...")
+        """
+        with session_factory() as db:
+            return get_log_window_service(
+                db,
+                settings,
+                project_id=project_id,
+                project_token=project_token,
+                cursor=cursor,
+                limit=limit,
+            )
+
+    @mcp.tool()
+    @_safe_tool
+    def submit_extracted_events(
+        project_id: str,
+        window_id: str,
+        events: list[dict[str, Any]],
+        project_token: str | None = None,
+    ) -> dict[str, Any]:
+        """발급된 로그 창(window_id)에 대해 빌더가 추출한 사건을 검증·추가 저장합니다.
+
+        예시: submit_extracted_events(project_id="prv-...", project_token="dtp_...",
+        window_id="win-...", events=[{"locator": "log:s1#u1", "actor": "HUMAN_INTERFACE",
+        "action": "DECIDE", "summary": "Bearer 도입", "quote": "Bearer auth"}])
+        """
+        with session_factory() as db:
+            return submit_extracted_events_service(
+                db,
+                settings,
+                project_id=project_id,
+                window_id=window_id,
+                events=events,
                 project_token=project_token,
             )
 

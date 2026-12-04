@@ -11,17 +11,19 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
-from app.db.models import Evidence, Project, Source
+from app.db.models import Evidence, Project, RegistrationJob, Source
 from app.domain.source_kinds import SOURCE_KIND_CLAUDE_CODE_JSONL, SOURCE_KIND_PLAIN_TEXT_LOG
 from app.repositories.project_repo import ProjectRepository
 from app.security.masking import mask_sensitive_text
 from app.security.project_token import generate_project_token
 from app.services.contest_mcp_tools import resolve_accessible_project
+from app.services.contest_repo_b import register_public_repo_service
 from app.services.log_parser import (
     LogParseError,
+    normalize_speaker_role,
     parse_claude_code_jsonl,
     parse_plain_text_log,
 )
@@ -46,8 +48,6 @@ def get_private_cleanup_stats() -> dict[str, Any]:
 
 _PRIVATE_LOG_NOTICE = (
     "제출한 로그는 마스킹 후 근거로만 저장되고 원문은 보관하지 않습니다. "
-    "분석(TC-24) 시 마스킹된 발췌가 Gemini 무료 티어로 전송되며, "
-    "무료 티어 입력은 제공자 제품 개선에 사용될 수 있습니다. "
     "보관 기간 후 자동 삭제되며 delete_private_project로 즉시 삭제할 수 있습니다."
 )
 _SUPPORTED_LOG_FORMATS = {"claude_code_jsonl", "plain_text"}
@@ -215,14 +215,48 @@ def create_private_project_service(
     raw_token, token_hash = generate_project_token()
     expires_at = (now + timedelta(hours=settings.private_project_retention_hours)).isoformat()
 
+    baseline_commit = "0" * 40
+    allowed_scope: list[str] = []
+    repo_link_status = "NONE"
+    repo_link_error: str | None = None
+    if normalized_url != "private://session-logs":
+        sf = sessionmaker(bind=db.get_bind(), expire_on_commit=False)
+        reg = register_public_repo_service(
+            sf,
+            settings,
+            repository_url=normalized_url,
+            project_name=clean_name,
+            run_async=False,
+        )
+        pub_pid = reg.get("project_id")
+        if pub_pid is None and reg.get("job_id"):
+            job_row = db.get(RegistrationJob, reg["job_id"])
+            if job_row is not None and job_row.status == "COMPLETED":
+                pub_pid = job_row.project_id
+            elif job_row is not None:
+                repo_link_status = job_row.status
+                repo_link_error = job_row.error_code
+        if pub_pid is not None:
+            pub_proj = db.get(Project, pub_pid)
+            if pub_proj is not None and (settings.repos_dir / pub_pid).is_dir():
+                baseline_commit = pub_proj.baseline_commit
+                allowed_scope = list(pub_proj.allowed_scope or [])
+                repo_link_status = "CONNECTED"
+            else:
+                repo_link_status = "FAILED"
+                repo_link_error = "CLONE_DIR_MISSING"
+        elif repo_link_status == "NONE":
+            repo_link_status = str(reg.get("status") or "FAILED")
+            repo_link_error = str(reg.get("error") or "REPO_LINK_FAILED")
+
     db.add(
         Project(
             id=project_id,
             name=clean_name,
             source_type="private_log",
             repository_ref=normalized_url,
-            baseline_commit="0" * 40,
-            allowed_scope=[],
+            baseline_commit=baseline_commit,
+            allowed_scope=allowed_scope,
             external_transfer_consent_at=now,
             consent_scope="contest_private_log",
             visibility="private",
@@ -232,17 +266,20 @@ def create_private_project_service(
     )
     db.commit()
 
-    return cap_tool_response(
-        {
-            "project_id": project_id,
-            "project_token": raw_token,
-            "visibility": "private",
-            "expires_at": expires_at,
-            "notice": _PRIVATE_LOG_NOTICE,
-            "token_warning": "이 토큰은 이번 응답에서만 1회 반환되며 서버는 해시만 저장합니다.",
-        },
-        max_chars=settings.mcp_max_response_chars,
-    )
+    payload: dict[str, Any] = {
+        "project_id": project_id,
+        "project_token": raw_token,
+        "visibility": "private",
+        "repository_ref": normalized_url,
+        "baseline_commit": baseline_commit,
+        "repo_link_status": repo_link_status,
+        "expires_at": expires_at,
+        "notice": _PRIVATE_LOG_NOTICE,
+        "token_warning": "이 토큰은 이번 응답에서만 1회 반환되며 서버는 해시만 저장합니다.",
+    }
+    if repo_link_error is not None:
+        payload["repo_link_error"] = repo_link_error
+    return cap_tool_response(payload, max_chars=settings.mcp_max_response_chars)
 
 
 def submit_session_log_service(
@@ -422,6 +459,8 @@ def _submit_session_log(
                 safe_excerpt=safe_excerpt,
                 content_hash=content_hash,
                 seq=next_seq + offset,
+                speaker_role=normalize_speaker_role(msg.role),
+                tool_names_json=list(msg.tool_names),
             )
         )
     db.commit()

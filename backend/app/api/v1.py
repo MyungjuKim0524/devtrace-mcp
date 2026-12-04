@@ -34,7 +34,7 @@ from app.security.masking import (
 )
 from app.services.llm_factory import LLMProjectContext, build_llm_client
 from app.services.llm_guard import SensitiveDataBlockedError
-from app.services.log_parser import LogParseError, parse_claude_code_jsonl
+from app.services.log_parser import LogParseError, normalize_speaker_role, parse_claude_code_jsonl
 from app.services.repo_registration import RepoRegistrationError, validate_repo_registration
 from app.services.report_service import build_project_report
 from app.services.review_service import ReviewResumeError, submit_review_and_resume
@@ -269,6 +269,8 @@ def create_source(
                 locator=msg.locator,
                 safe_excerpt=mask_sensitive_text(msg.text)[:400],
                 seq=next_seq + offset,
+                speaker_role=normalize_speaker_role(msg.role),
+                tool_names_json=list(msg.tool_names),
             )
         )
     db.commit()

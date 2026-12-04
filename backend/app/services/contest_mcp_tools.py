@@ -25,6 +25,7 @@ from app.db.models import (
     DevelopmentEvent,
     EventEvidence,
     Evidence,
+    ExtractionWindow,
     Project,
     RegistrationJob,
     Review,
@@ -32,6 +33,7 @@ from app.db.models import (
 )
 from app.domain.source_kinds import (
     CONVERSATION_LOG_KINDS,
+    GIT_CODE_KINDS,
     REPO_DOCUMENT_KINDS,
     SOURCE_KIND_REPO_INSTRUCTION,
     SOURCE_KIND_USER_STATEMENT,
@@ -40,12 +42,14 @@ from app.domain.source_kinds import (
 from app.security.masking import mask_sensitive_text
 from app.security.project_token import verify_project_token
 from app.services.evidence_verifier import verify_evidence_references
+from app.services.quote_grounding import verify_support_quotes
 from app.services.report_service import build_project_report
 from app.services.review_service import (
     ReviewResumeError,
     create_review_record,
     submit_review_and_resume,
 )
+from app.services.run_persistence import count_project_evidence_analysis
 from app.services.tech_stack import classify_components, extract_tech_stack
 from app.tools.contest_mcp_common import cap_tool_response, paginate_items
 from app.tools.git_tools import get_repository_tree
@@ -81,7 +85,7 @@ _ENTRYPOINT_FILENAMES = {
     "app.tsx",
 }
 _SEMANTIC_NOTICE = (
-    "의미 지지 여부는 검사하지 않습니다. "
+    "의미 지지 여부는 검사하지 않습니다(인용 포함은 의미 지지의 필요조건일 뿐입니다). "
     "근거 존재·동일 프로젝트·기준 커밋 일치·상태 정합성만 검증했습니다."
 )
 
@@ -96,8 +100,10 @@ def _mask(text: str) -> str:
 
 
 def _is_untrusted_repo_content(source_kind: str, locator: str) -> bool:
-    return source_kind in REPO_DOCUMENT_KINDS or locator.startswith(
-        ("doc:", "instr:")
+    return (
+        source_kind in REPO_DOCUMENT_KINDS
+        or source_kind in GIT_CODE_KINDS
+        or locator.startswith(("doc:", "instr:", "diff:"))
     )
 
 
@@ -236,12 +242,42 @@ def get_contribution_report_service(
     except ValueError as exc:
         return {"error": "INVALID_CURSOR", "message": str(exc)}
 
+    win_rows = db.scalars(
+        select(ExtractionWindow).where(ExtractionWindow.project_id == project_id)
+    ).all()
+    exhausted_windows = [w for w in win_rows if w.status == "EXHAUSTED"]
+    exhausted_ev_ids = {eid for w in exhausted_windows for eid in (w.evidence_ids_json or [])}
+    empty_submitted_windows = [w for w in win_rows if w.status == "SUBMITTED_EMPTY"]
+    empty_submitted_ev_ids = {
+        eid for w in empty_submitted_windows for eid in (w.evidence_ids_json or [])
+    }
+    ev_analysis_counts = count_project_evidence_analysis(db, project_id)
+    provenance_counts = dict(
+        Counter(str(e.get("source_origin", "server_llm")) for e in report.events)
+    )
+
     payload = {
         "project_id": report.project_id,
         "baseline_commit": report.baseline_commit,
         "event_count": len(report.events),
         "decision_count": len(report.decisions),
         "status_counts": status_counts,
+        "event_provenance": provenance_counts,
+        "extraction_attempts_total": sum(w.attempts for w in win_rows),
+        "extraction_rejected_total": sum(w.rejected_count for w in win_rows),
+        "unsubmitted_windows": sum(
+            1 for w in win_rows if w.status not in {"SUBMITTED", "SUBMITTED_EMPTY"}
+        ),
+        "empty_submitted_windows": len(empty_submitted_windows),
+        "empty_submitted_messages": len(empty_submitted_ev_ids),
+        "empty_submitted_label": "사건 없음으로 제출",
+        "exhausted_windows": len(exhausted_windows),
+        "exhausted_messages": len(exhausted_ev_ids),
+        "unanalyzed_exhausted_label": "미분석(시도 소진)",
+        **ev_analysis_counts,
+        "report_sections_notice": (
+            "사건·결정·주장 검증 상태는 '서버 검증 사실'이며 에이전트 요약과 구분됩니다(S8)."
+        ),
         "claim_scope_notice": (
             "각 주장의 검증 상태는 해당 실행(created_run_id)에서 새로 분석한 사건 기준입니다."
         ),
@@ -429,6 +465,7 @@ def verify_claim_service(
     claimed_status: str,
     project_token: str | None = None,
     claim_id: str | None = None,
+    support_quotes: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     proj = resolve_accessible_project(db, project_id, project_token)
     if proj is None:
@@ -489,7 +526,7 @@ def verify_claim_service(
 
     # Check independent source group count for CORROBORATED consistency (TC-28)
     src_rows = db.execute(
-        select(Source.id, Source.kind, Evidence.locator)
+        select(Source.id, Source.kind, Evidence.id, Evidence.locator, Evidence.safe_excerpt)
         .join(Evidence, Evidence.source_id == Source.id)
         .where(
             Evidence.project_id == project_id,
@@ -498,14 +535,17 @@ def verify_claim_service(
     ).all()
     independent_groups = {
         group
-        for _, kind, _ in src_rows
+        for _, kind, _, _, _ in src_rows
         if (group := source_independence_group(kind)) is not None
     }
-    distinct_kinds = {kind for _, kind, _ in src_rows}
-    has_untrusted_doc = any(_is_untrusted_repo_content(kind, loc) for _, kind, loc in src_rows)
+    distinct_kinds = {kind for _, kind, _, _, _ in src_rows}
+    excerpts_by_id = {ev_id: (excerpt or "") for _, _, ev_id, _, excerpt in src_rows}
+    has_untrusted_doc = any(
+        _is_untrusted_repo_content(kind, loc) for _, kind, _, loc, _ in src_rows
+    )
     has_instruction_doc = any(
         kind == SOURCE_KIND_REPO_INSTRUCTION or loc.startswith("instr:")
-        for _, kind, loc in src_rows
+        for _, kind, _, loc, _ in src_rows
     )
 
     reasons: list[str] = []
@@ -522,6 +562,25 @@ def verify_claim_service(
             "(대화 로그·git 코드/커밋·저장소 문서 등) 근거가 필요해 "
             f"{effective_status}로 하향 조정되었습니다."
         )
+
+    quote_grounded = False
+    quote_results: list[dict[str, Any]] = []
+    if support_quotes is not None:
+        quote_grounded, quote_results, quote_err = verify_support_quotes(
+            support_quotes=support_quotes,
+            excerpts_by_id=excerpts_by_id,
+            min_chars=settings.quote_min_chars,
+            max_chars=settings.quote_max_chars,
+            max_count=settings.quote_max_count,
+        )
+        if not quote_grounded and effective_status in {"DIRECT_OBSERVED", "CORROBORATED"}:
+            verdict = "DOWNGRADED"
+            effective_status = "INFERRED"
+            reasons.append(
+                f"원문 인용(support_quotes) 대조 실패({quote_err})로 "
+                "INFERRED로 하향 조정되었습니다."
+            )
+
     if has_instruction_doc:
         reasons.append(
             "에이전트 지침 파일 근거는 'AI 도구에 준 지침이 있었다'는 사실까지만 지지하며, "
@@ -538,6 +597,8 @@ def verify_claim_service(
         "verified_evidence_ids": ref_res.verified_evidence_ids,
         "rejected_refs": [],
         "independent_source_count": len(independent_groups),
+        "quote_grounded": quote_grounded,
+        "quote_results": quote_results,
         "reasons": reasons,
         "semantic_support_checked": False,
         "notice": _SEMANTIC_NOTICE,

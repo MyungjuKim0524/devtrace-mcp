@@ -111,6 +111,12 @@ class Evidence(Base):
         String(36), ForeignKey("agent_runs.id", ondelete="SET NULL"), nullable=True
     )
     seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    speaker_role: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="unknown", server_default="unknown"
+    )
+    tool_names_json: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, default=list, server_default="[]"
+    )
 
     source: Mapped[Source] = relationship(back_populates="evidences")
 
@@ -130,6 +136,16 @@ class DevelopmentEvent(Base):
     action: Mapped[str] = mapped_column(String(64), nullable=False)
     occurred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     summary: Mapped[str] = mapped_column(Text, nullable=False)
+    source_origin: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="server_llm", server_default="server_llm"
+    )
+    window_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("extraction_windows.id", ondelete="SET NULL"), nullable=True
+    )
+    quote_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
 
 
 class EventEvidence(Base):
@@ -378,3 +394,30 @@ class InvestigationJob(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utc_now
     )
+
+
+class ExtractionWindow(Base):
+    __tablename__ = "extraction_windows"
+    __table_args__ = (
+        UniqueConstraint("project_id", "id", name="uq_ext_windows_project_id"),
+        Index("ix_ext_windows_project_status", "project_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="ISSUED")
+    locator_list: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    evidence_ids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    rubric_version: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="extract_events.v1"
+    )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    rejected_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    issued_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now
+    )
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
