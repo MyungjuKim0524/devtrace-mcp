@@ -26,6 +26,11 @@ from app.db.models import (
     RegistrationJob,
     Source,
 )
+from app.domain.source_kinds import (
+    SOURCE_KIND_GIT_COMMIT,
+    SOURCE_KIND_REPO_DOCUMENT,
+    SOURCE_KIND_REPO_INSTRUCTION,
+)
 from app.security.masking import mask_sensitive_text
 from app.services.tech_stack import classify_area_name
 from app.tools.contest_mcp_common import cap_tool_response
@@ -258,7 +263,9 @@ def _collect_repo_doc_evidences(
         prefix = "instr" if is_instr else "doc"
         collected.append(
             {
-                "source_kind": "repo_instruction" if is_instr else "repo_document",
+                "source_kind": (
+                    SOURCE_KIND_REPO_INSTRUCTION if is_instr else SOURCE_KIND_REPO_DOCUMENT
+                ),
                 "locator": f"{prefix}:{_mask(rel)}:L1-L{end_line}@{baseline_commit[:7]}",
                 "safe_excerpt": safe_excerpt,
                 "content_hash": hashlib.sha256(safe_excerpt.encode("utf-8")).hexdigest(),
@@ -596,7 +603,7 @@ def _run_registration_job(
             src = Source(
                 id=f"src-{uuid.uuid4().hex[:12]}",
                 project_id=project_id,
-                kind="git_commit",
+                kind=SOURCE_KIND_GIT_COMMIT,
                 external_id=repository_url,
                 version=baseline_commit,
             )

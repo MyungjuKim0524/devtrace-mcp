@@ -30,6 +30,13 @@ from app.db.models import (
     Review,
     Source,
 )
+from app.domain.source_kinds import (
+    CONVERSATION_LOG_KINDS,
+    REPO_DOCUMENT_KINDS,
+    SOURCE_KIND_REPO_INSTRUCTION,
+    SOURCE_KIND_USER_STATEMENT,
+    source_independence_group,
+)
 from app.security.masking import mask_sensitive_text
 from app.security.project_token import verify_project_token
 from app.services.evidence_verifier import verify_evidence_references
@@ -89,7 +96,7 @@ def _mask(text: str) -> str:
 
 
 def _is_untrusted_repo_content(source_kind: str, locator: str) -> bool:
-    return source_kind in {"repo_document", "repo_instruction"} or locator.startswith(
+    return source_kind in REPO_DOCUMENT_KINDS or locator.startswith(
         ("doc:", "instr:")
     )
 
@@ -480,7 +487,7 @@ def verify_claim_service(
             max_chars=settings.mcp_max_response_chars,
         )
 
-    # Check independent source count for CORROBORATED consistency
+    # Check independent source group count for CORROBORATED consistency (TC-28)
     src_rows = db.execute(
         select(Source.id, Source.kind, Evidence.locator)
         .join(Evidence, Evidence.source_id == Source.id)
@@ -489,24 +496,30 @@ def verify_claim_service(
             Evidence.id.in_(ref_res.verified_evidence_ids),
         )
     ).all()
-    distinct_sources = {sid for sid, _, _ in src_rows}
+    independent_groups = {
+        group
+        for _, kind, _ in src_rows
+        if (group := source_independence_group(kind)) is not None
+    }
     distinct_kinds = {kind for _, kind, _ in src_rows}
     has_untrusted_doc = any(_is_untrusted_repo_content(kind, loc) for _, kind, loc in src_rows)
     has_instruction_doc = any(
-        kind == "repo_instruction" or loc.startswith("instr:") for _, kind, loc in src_rows
+        kind == SOURCE_KIND_REPO_INSTRUCTION or loc.startswith("instr:")
+        for _, kind, loc in src_rows
     )
 
     reasons: list[str] = []
     verdict = "VERIFIED"
     effective_status = claimed_status
-    if claimed_status == "CORROBORATED" and len(distinct_sources) < 2:
+    if claimed_status == "CORROBORATED" and len(independent_groups) < 2:
         verdict = "DOWNGRADED"
-        if distinct_kinds <= {"claude_log", "user_statement"}:
+        if distinct_kinds <= (CONVERSATION_LOG_KINDS | {SOURCE_KIND_USER_STATEMENT}):
             effective_status = "INFERRED"
         else:
             effective_status = "DIRECT_OBSERVED"
         reasons.append(
-            "CORROBORATED 상태는 서로 다른 2개 이상의 독립 출처(Source) 근거가 필요해 "
+            "CORROBORATED 상태는 서로 다른 2개 이상의 독립 출처군"
+            "(대화 로그·git 코드/커밋·저장소 문서 등) 근거가 필요해 "
             f"{effective_status}로 하향 조정되었습니다."
         )
     if has_instruction_doc:
@@ -524,7 +537,7 @@ def verify_claim_service(
         "effective_status": effective_status,
         "verified_evidence_ids": ref_res.verified_evidence_ids,
         "rejected_refs": [],
-        "independent_source_count": len(distinct_sources),
+        "independent_source_count": len(independent_groups),
         "reasons": reasons,
         "semantic_support_checked": False,
         "notice": _SEMANTIC_NOTICE,

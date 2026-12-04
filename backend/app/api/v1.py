@@ -25,6 +25,7 @@ from app.db.models import (
     Source,
     ToolTrace,
 )
+from app.domain.source_kinds import CONVERSATION_LOG_KINDS, SOURCE_KIND_CLAUDE_CODE_JSONL
 from app.repositories.project_repo import ProjectRepository
 from app.security.masking import (
     mask_sensitive_text,
@@ -242,7 +243,7 @@ def create_source(
     source = Source(
         id=uuid.uuid4().hex[:16],
         project_id=project_id,
-        kind="claude_code_jsonl",
+        kind=SOURCE_KIND_CLAUDE_CODE_JSONL,
         external_id=body.external_id,
         version=parsed.format_version,
         validation_status="warning" if findings else "passed",
@@ -574,7 +575,7 @@ def get_evidence_detail(
     src = repo.get_source(project_id, ev.source_id)
     return {
         "evidence_id": ev.id,
-        "source_type": "log" if src and "jsonl" in src.kind else "code",
+        "source_type": "log" if src and src.kind in CONVERSATION_LOG_KINDS else "code",
         "locator": ev.locator,
         "version": src.version if src else "unknown",
         "safe_excerpt": ev.safe_excerpt or "",

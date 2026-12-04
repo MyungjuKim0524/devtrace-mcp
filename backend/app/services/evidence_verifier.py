@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import Evidence, Source
+from app.domain.source_kinds import VERSIONED_REPO_KINDS
 
 
 class ReferenceVerificationResult(BaseModel):
@@ -53,7 +54,7 @@ def verify_evidence_references(
         ev, src = pair
         # For commit/code/repo-doc sources, version must match baseline_commit
         if (
-            src.kind in {"git_code", "git_commit", "repo_document", "repo_instruction"}
+            src.kind in VERSIONED_REPO_KINDS
             and src.version != baseline_commit
         ):
             rejected.append(eid)

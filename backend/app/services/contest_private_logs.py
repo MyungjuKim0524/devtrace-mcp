@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.db.models import Evidence, Project, Source
+from app.domain.source_kinds import SOURCE_KIND_CLAUDE_CODE_JSONL, SOURCE_KIND_PLAIN_TEXT_LOG
 from app.repositories.project_repo import ProjectRepository
 from app.security.masking import mask_sensitive_text
 from app.security.project_token import generate_project_token
@@ -337,10 +338,10 @@ def _submit_session_log(
     try:
         if fmt == "claude_code_jsonl":
             parsed = parse_claude_code_jsonl(content)
-            source_kind = "claude_code_jsonl"
+            source_kind = SOURCE_KIND_CLAUDE_CODE_JSONL
         else:
             parsed = parse_plain_text_log(content, source_external_id=external_id)
-            source_kind = "plain_text_log"
+            source_kind = SOURCE_KIND_PLAIN_TEXT_LOG
     except LogParseError as exc:
         return {"error": "LOG_PARSE_ERROR", "message": str(exc)}
 
@@ -396,7 +397,7 @@ def _submit_session_log(
     masked_count = 0
     for offset, msg in enumerate(messages_to_store, start=1):
         locator = msg.locator
-        if source_kind == "claude_code_jsonl" and msg.message_id.startswith("line-"):
+        if source_kind == SOURCE_KIND_CLAUDE_CODE_JSONL and msg.message_id.startswith("line-"):
             locator = f"log:{parsed.session_id}#{external_id}-{msg.message_id}"
         locator = mask_sensitive_text(locator)
         if locator in seen_locators:

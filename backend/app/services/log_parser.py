@@ -7,6 +7,11 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from app.domain.source_kinds import (
+    SOURCE_KIND_CLAUDE_CODE_JSONL,
+    SOURCE_KIND_PLAIN_TEXT_LOG,
+)
+
 
 class LogParseError(ValueError):
     """Raised when a JSONL log line cannot be parsed or lacks required structure."""
@@ -22,7 +27,7 @@ class ParsedLogMessage(BaseModel):
 
 
 class ParsedSessionLog(BaseModel):
-    source_tool: str = "claude_code_jsonl"
+    source_tool: str = SOURCE_KIND_CLAUDE_CODE_JSONL
     format_version: str
     session_id: str
     messages: list[ParsedLogMessage] = Field(default_factory=list)
@@ -156,7 +161,7 @@ def parse_plain_text_log(
         raise LogParseError("No non-empty lines found in plain_text input.")
 
     return ParsedSessionLog(
-        source_tool="plain_text_log",
+        source_tool=SOURCE_KIND_PLAIN_TEXT_LOG,
         format_version=format_version,
         session_id=source_external_id,
         messages=messages,
