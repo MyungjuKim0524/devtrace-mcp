@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import logging
+import sys
 import threading
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -52,6 +55,7 @@ from app.services.contest_repo_b import (
     get_registration_status_service,
     register_public_repo_service,
 )
+from app.tools.contest_mcp_common import response_text_length
 
 _logger = logging.getLogger(__name__)
 
@@ -74,14 +78,21 @@ def _safe_tool(fn: Callable[..., dict[str, Any]]) -> Callable[..., Awaitable[dic
     and a reference id are logged; the client gets the reference id to report.
     """
 
-    def _run_serialized(kwargs: dict[str, Any]) -> dict[str, Any]:
+    def _run_serialized(kwargs: dict[str, Any], timing: dict[str, float]) -> dict[str, Any]:
+        queued = time.perf_counter()
         with _TOOL_EXECUTION_LOCK:
-            return fn(**kwargs)
+            started = time.perf_counter()
+            timing["wait"] = started - queued
+            try:
+                return fn(**kwargs)
+            finally:
+                timing["run"] = time.perf_counter() - started
 
     @functools.wraps(fn)
     async def wrapper(**kwargs: Any) -> dict[str, Any]:
+        timing: dict[str, float] = {}
         try:
-            return await anyio.to_thread.run_sync(_run_serialized, kwargs)
+            result = await anyio.to_thread.run_sync(_run_serialized, kwargs, timing)
         except Exception as exc:  # noqa: BLE001 - boundary: never leak internals to clients
             ref = uuid.uuid4().hex[:12]
             _logger.warning(
@@ -90,13 +101,59 @@ def _safe_tool(fn: Callable[..., dict[str, Any]]) -> Callable[..., Awaitable[dic
                 type(exc).__name__,
                 ref,
             )
-            return {
+            result = {
                 "error": "INTERNAL_ERROR",
                 "message": _INTERNAL_ERROR_MESSAGE,
                 "request_id": ref,
             }
+        log_tool_call(fn.__name__, kwargs, result, timing)
+        return result
 
     return wrapper
+
+
+_tool_call_logger = logging.getLogger("devtrace.tool_calls")
+
+
+def ensure_tool_call_logging() -> None:
+    """Emit tool-call lines at INFO on stderr even when no logging config is installed.
+
+    The hosting log is the only place step 2 / step 5 measurements can read tool order and
+    timing (Endpoint responses carry only the final text), so this logger does not depend on
+    the root logger's level.
+    """
+    if not _tool_call_logger.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s"))
+        _tool_call_logger.addHandler(handler)
+    _tool_call_logger.setLevel(logging.INFO)
+    _tool_call_logger.propagate = False
+
+
+def log_tool_call(
+    name: str, kwargs: dict[str, Any], result: Any, timing: dict[str, float]
+) -> None:
+    """Log one tool call: name, outcome code, timing and sizes only.
+
+    Never logs argument values or response content (log text, quotes, tokens). The project
+    is identified by a short one-way hash so one builder run can be grouped in the log.
+    """
+    error = result.get("error") if isinstance(result, dict) else None
+    project_id = kwargs.get("project_id")
+    project = (
+        hashlib.sha256(str(project_id).encode("utf-8")).hexdigest()[:8] if project_id else "-"
+    )
+    _tool_call_logger.info(
+        "tool_call name=%s outcome=%s project=%s wait_ms=%d run_ms=%d arg_chars=%d "
+        "resp_chars=%d",
+        name,
+        str(error) if error else "ok",
+        project,
+        round(timing.get("wait", 0.0) * 1000),
+        round(timing.get("run", 0.0) * 1000),
+        response_text_length(kwargs),
+        response_text_length(result),
+    )
 
 
 def create_contest_mcp_server(
@@ -104,6 +161,7 @@ def create_contest_mcp_server(
     session_factory: sessionmaker[Session],
 ) -> FastMCP:
     """Build FastMCP Streamable HTTP server exposing deterministic contest tools."""
+    ensure_tool_call_logging()
     mcp = FastMCP(
         "devtrace-contest",
         stateless_http=True,

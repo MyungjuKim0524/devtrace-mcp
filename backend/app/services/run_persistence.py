@@ -40,7 +40,6 @@ from app.domain.source_kinds import (
     GIT_CODE_KINDS,
     SOURCE_GROUP_GIT_CODE,
     SOURCE_KIND_GIT_CODE,
-    SOURCE_KIND_GIT_COMMIT,
     source_independence_group,
 )
 from app.domain.tool_kinds import tool_call_lifts_cap
@@ -55,7 +54,12 @@ from app.services.evidence_verifier import (
     verify_evidence_references,
 )
 from app.tools.git_runner import GitRunnerError
-from app.tools.git_tools import get_commit_history, get_git_diff, get_repository_tree
+from app.tools.git_tools import (
+    get_commit_history,
+    get_commit_parents,
+    get_git_diff,
+    get_repository_tree,
+)
 from app.tools.scope_guard import ToolScopeContext, ToolScopeError
 
 DEFAULT_EXCERPT_CHARS = 4000
@@ -314,26 +318,62 @@ class _DecisionDraft:
     links: list[tuple[int, str]] = field(default_factory=list)
 
 
-def derive_decisions(events: list[ExtractedEvent], *, goal: str) -> list[_DecisionDraft]:
-    """Deterministically group extracted events into decision drafts (ADR-018 B(a)).
+def derive_decisions(
+    events: list[ExtractedEvent],
+    *,
+    goal: str,
+    event_ids: Sequence[str] | None = None,
+    target_decision_event_ids: Sequence[str | None] | None = None,
+    unlinked_events_out: dict[int, tuple[str, str]] | None = None,
+) -> list[_DecisionDraft]:
+    """Deterministically group extracted events into decision drafts (ADR-018 B(a), PR2 2.1).
 
-    DECIDE opens a decision; REVISE opens one that supersedes the previous decision.
-    Context since the previous decision supplies problem / alternatives / constraints;
-    APPROVE / REJECT / IMPLEMENT / VERIFY after a decision attach to it.
+    DECIDE opens a decision; REVISE opens one that supersedes the targeted (or sole prior)
+    decision. Context since the previous decision supplies problem / alternatives / constraints;
+    APPROVE / REJECT / IMPLEMENT / VERIFY attach to their explicit target decision when given,
+    to the sole prior decision when unambiguous, or remain unlinked when >= 2 decisions exist
+    without an explicit target.
     """
     drafts: list[_DecisionDraft] = []
     pending: list[int] = []  # context event indexes since the last decision
+    decision_index_by_event_id: dict[str, int] = {}
+
     for idx, ev in enumerate(events):
+        ev_id = event_ids[idx] if event_ids is not None else None
+        explicit_target = (
+            target_decision_event_ids[idx] if target_decision_event_ids is not None else None
+        )
         if ev.action in {"DECIDE", "REVISE"}:
             ctx = [events[i] for i in pending]
             problem = next((e.summary for e in ctx if e.action in _CONTEXT_PROBLEM), None)
+            prev_index: int | None = None
+            if ev.action == "REVISE":
+                if explicit_target:
+                    resolved = decision_index_by_event_id.get(explicit_target)
+                    if resolved is not None and resolved < len(drafts):
+                        prev_index = resolved
+                    elif unlinked_events_out is not None:
+                        unlinked_events_out[idx] = (
+                            "INVALID_TARGET_UNLINKED",
+                            "지정한 수정 대상 결정 사건을 찾을 수 없거나 순서가 올바르지 않아 "
+                            "연결하지 못했습니다.",
+                        )
+                elif len(drafts) == 1:
+                    prev_index = 0
+                elif len(drafts) >= 2 and unlinked_events_out is not None:
+                    unlinked_events_out[idx] = (
+                        "AMBIGUOUS_UNLINKED",
+                        "여러 결정이 존재하지만 수정 대상 결정 참조가 없어 이전 결정을 "
+                        "확정할 수 없습니다.",
+                    )
+
             draft = _DecisionDraft(
                 problem=problem or f"조사 목표: {goal}",
                 decision=ev.summary,
                 state="REVISED" if ev.action == "REVISE" else "DECIDED",
                 alternatives=[e.summary for e in ctx if e.action in _CONTEXT_ALTERNATIVE],
                 constraints=[e.summary for e in ctx if e.action in _CONTEXT_CONSTRAINT],
-                previous_index=(len(drafts) - 1) if ev.action == "REVISE" and drafts else None,
+                previous_index=prev_index,
             )
             for i in pending:
                 action = events[i].action
@@ -345,9 +385,31 @@ def derive_decisions(events: list[ExtractedEvent], *, goal: str) -> list[_Decisi
                     draft.links.append((i, "constraint"))
             draft.links.append((idx, "revised_by" if ev.action == "REVISE" else "decided_by"))
             drafts.append(draft)
+            if ev_id:
+                decision_index_by_event_id[ev_id] = len(drafts) - 1
             pending = []
-        elif ev.action in _FOLLOWUP_RELATION and drafts:
-            drafts[-1].links.append((idx, _FOLLOWUP_RELATION[ev.action]))
+        elif ev.action in _FOLLOWUP_RELATION:
+            if explicit_target:
+                resolved = decision_index_by_event_id.get(explicit_target)
+                if resolved is not None and resolved < len(drafts):
+                    drafts[resolved].links.append((idx, _FOLLOWUP_RELATION[ev.action]))
+                elif unlinked_events_out is not None:
+                    unlinked_events_out[idx] = (
+                        "INVALID_TARGET_UNLINKED",
+                        "지정한 대상 결정 사건이 같은 프로젝트의 선행 결정이 아니어서 "
+                        "연결하지 못했습니다.",
+                    )
+            elif len(drafts) == 1:
+                drafts[0].links.append((idx, _FOLLOWUP_RELATION[ev.action]))
+            elif len(drafts) >= 2:
+                if unlinked_events_out is not None:
+                    unlinked_events_out[idx] = (
+                        "AMBIGUOUS_UNLINKED",
+                        "여러 결정이 존재하지만 대상 결정 참조가 없어 주제 연결을 "
+                        "확정할 수 없습니다.",
+                    )
+            else:
+                pending.append(idx)
         else:
             pending.append(idx)
     return drafts
@@ -449,11 +511,16 @@ def claim_source_groups(db: Session, *, project_id: str, evidence_ids: Sequence[
 
 
 def reconcile_status_with_linked_groups(claim: Claim, *, linked_groups: set[str]) -> None:
-    """Keep a stored CORROBORATED claim consistent with its linked evidence (TC-49).
+    """Keep a stored claim consistent with its linked evidence (TC-49, PR1).
 
-    `verify_claim` downgrades CORROBORATED when linked evidence spans < 2 source groups, so the
-    server never stores a status that its own tool would reject.
+    `verify_claim` downgrades CORROBORATED when linked evidence spans < 2 source groups, and
+    downgrades DIRECT_OBSERVED/CORROBORATED when no linked evidence exists, so the server
+    never stores a status that its own tool would reject.
     """
+    if claim.verification_status in {"CORROBORATED", "DIRECT_OBSERVED"} and not linked_groups:
+        claim.verification_status = "UNDETERMINED"
+        claim.uncertainty_reason = "연결된 검증 근거가 없어 판단 불가로 하향했습니다."
+        return
     if claim.verification_status != "CORROBORATED":
         return
     if len(linked_groups) >= 2 and SOURCE_GROUP_GIT_CODE in linked_groups:
@@ -504,7 +571,9 @@ def rederive_project_decisions(
     db.flush()
 
     all_dev_events = db.scalars(
-        select(DevelopmentEvent).where(DevelopmentEvent.project_id == project_id)
+        select(DevelopmentEvent)
+        .where(DevelopmentEvent.project_id == project_id)
+        .order_by(DevelopmentEvent.window_id, DevelopmentEvent.batch_index)
     ).all()
     min_seq_rows = db.execute(
         select(EventEvidence.event_id, func.min(Evidence.seq))
@@ -556,8 +625,31 @@ def rederive_project_decisions(
         for ev in ordered_dev_events
     ]
 
+    unlinked_by_idx: dict[int, tuple[str, str]] = {}
     decision_ids: list[str] = []
-    for draft in derive_decisions(derive_input, goal=goal):
+    drafts = derive_decisions(
+        derive_input,
+        goal=goal,
+        event_ids=[ev.id for ev in ordered_dev_events],
+        target_decision_event_ids=[ev.target_decision_event_id for ev in ordered_dev_events],
+        unlinked_events_out=unlinked_by_idx,
+    )
+    for idx, ev in enumerate(ordered_dev_events):
+        if idx in unlinked_by_idx:
+            ev.target_link_status, ev.unlinked_reason = unlinked_by_idx[idx]
+        elif ev.action in _FOLLOWUP_RELATION or ev.action == "REVISE":
+            if ev.target_decision_event_id:
+                ev.target_link_status = "EXPLICIT"
+                ev.unlinked_reason = None
+            elif len(drafts) >= 1:
+                ev.target_link_status = "IMPLICIT_LEGACY"
+                ev.unlinked_reason = None
+            else:
+                ev.target_link_status = None
+                ev.unlinked_reason = None
+
+    followup_relations = set(_FOLLOWUP_RELATION.values())
+    for draft in drafts:
         decision_id = uuid.uuid4().hex[:16]
         db.add(
             DecisionRecord(
@@ -576,15 +668,18 @@ def rederive_project_decisions(
         db.flush()
         for event_index, relation in dict.fromkeys(draft.links):
             target_ev = ordered_dev_events[event_index]
+            has_log_evidence = target_ev.id in min_seq_by_event
+            if relation in followup_relations and not target_ev.target_decision_event_id:
+                link_status = "UNDETERMINED"
+            else:
+                link_status = "DIRECT_OBSERVED" if has_log_evidence else "UNDETERMINED"
             db.add(
                 DecisionEvent(
                     project_id=project_id,
                     decision_id=decision_id,
                     event_id=target_ev.id,
                     relation_type=relation,
-                    status=(
-                        "DIRECT_OBSERVED" if target_ev.id in min_seq_by_event else "UNDETERMINED"
-                    ),
+                    status=link_status,
                 )
             )
         decision_ids.append(decision_id)
@@ -806,6 +901,7 @@ _COMMIT_SHA_RE = re.compile(r"\b[0-9a-fA-F]{7,40}\b")
 _EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 # get_commit_history caps one call at 50 commits (git_tools); the setting allows up to 100.
 _HISTORY_CALL_CAP = 50
+_CODE_EVIDENCE_EXCERPT_MAX_CHARS = 400
 
 
 @dataclass
@@ -821,6 +917,7 @@ class RepoCrosscheckCache:
     """
 
     dir_files: dict[str, list[str] | None] = field(default_factory=dict)
+    truncated_dirs: set[str] = field(default_factory=set)
     recent_commits: list[dict[str, str]] | None = None
     history_failed: bool = False
 
@@ -828,8 +925,268 @@ class RepoCrosscheckCache:
 @dataclass
 class _CrosscheckResult:
     confirmed_locators: list[str] = field(default_factory=list)
+    observed_diff_locators: list[str] = field(default_factory=list)
+    unrelated_diff_locators: list[str] = field(default_factory=list)
     tool_calls: int = 0
     effective_range: int = 0
+    inspected_commit_count: int = 0
+    history_status: str = "NO_CHANGE_OBSERVED"
+    limit_reason: str | None = None
+    interpretation_notes: list[str] = field(default_factory=list)
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_가-힣]{2,}")
+_STOPWORDS = frozenset(
+    {
+        "implement",
+        "implemented",
+        "implementation",
+        "add",
+        "added",
+        "update",
+        "updated",
+        "fix",
+        "fixed",
+        "change",
+        "changed",
+        "create",
+        "created",
+        "edit",
+        "edited",
+        "write",
+        "written",
+        "build",
+        "built",
+        "make",
+        "made",
+        "setup",
+        "now",
+        "here",
+        "then",
+        "also",
+        "just",
+        "only",
+        "file",
+        "files",
+        "code",
+        "test",
+        "tests",
+        "verify",
+        "verified",
+        "use",
+        "using",
+        "with",
+        "for",
+        "the",
+        "and",
+        "from",
+        "into",
+        "in",
+        "on",
+        "to",
+        "of",
+        "구현",
+        "추가",
+        "수정",
+        "변경",
+        "작성",
+        "적용",
+        "파일",
+        "코드",
+        "테스트",
+        "검증",
+        "확인",
+        "사용",
+        "기반",
+        "도입",
+        "결정",
+        "완료",
+    }
+)
+_TEST_RUNNER_RE = re.compile(
+    r"\b(?:pytest|vitest|jest|unittest|go\s+test|cargo\s+test|npm\s+test)\b",
+    re.IGNORECASE,
+)
+_TEST_COUNT_LINE_RE = re.compile(r"^\d+\s+(?:passed|failed|errors?|skipped|xfailed)\b")
+_TEST_FAIL_RE = re.compile(r"\b[1-9]\d*\s+failed\b")
+_TEST_PASS_RE = re.compile(r"\b[1-9]\d*\s+passed\b")
+
+
+def _extract_diff_hunk_range(diff_text: str) -> str:
+    """Summarize changed target-file line ranges from unified diff hunk headers."""
+    ranges: list[str] = []
+    for start_str, count_str in _HUNK_HEADER_RE.findall(diff_text)[:3]:
+        start = int(start_str)
+        count = int(count_str) if count_str else 1
+        end = start + max(0, count - 1)
+        ranges.append(f"L{start}-L{end}" if end > start else f"L{start}")
+    return ",".join(ranges) if ranges else "L0"
+
+
+def _is_comment_only_diff(diff_text: str, *, path: str = "") -> bool:
+    """True when every added/removed line in `diff_text` is blank or a comment."""
+    is_doc = path.lower().endswith((".md", ".rst", ".txt"))
+    for line in diff_text.splitlines():
+        if line.startswith(("+++ ", "--- ", "@@ ", "diff ", "index ")):
+            continue
+        if not line.startswith(("+", "-")):
+            continue
+        body = line[1:].strip()
+        if not body:
+            continue
+        if not (
+            (not is_doc and body.startswith("#"))
+            or body.startswith("//")
+            or body.startswith("/*")
+            or body.startswith("*")
+            or body.startswith('"""')
+            or body.startswith("'''")
+        ):
+            return False
+    return True
+
+
+def _content_tokens_for_diff(
+    *, path: str, events: Sequence[DevelopmentEvent], decision_text: str
+) -> set[str]:
+    path_parts = {p.lower() for p in re.split(r"[/._-]+", path) if p}
+    texts = [
+        decision_text,
+        *(ev.summary or "" for ev in events),
+        *(ev.quote_text or "" for ev in events),
+    ]
+    tokens: set[str] = set()
+    for text in texts:
+        for raw in _TOKEN_RE.findall(text):
+            low = raw.lower()
+            if low in _STOPWORDS or low in path_parts or low.isdigit():
+                continue
+            tokens.add(low)
+            for sub in re.split(r"[_-]+", _CAMEL_SPLIT_RE.sub(" ", raw)):
+                sub_low = sub.lower()
+                if len(sub_low) >= 2 and sub_low not in _STOPWORDS and sub_low not in path_parts:
+                    tokens.add(sub_low)
+    return tokens
+
+
+def _is_diff_relevant_to_events(
+    diff_text: str,
+    *,
+    path: str,
+    events: Sequence[DevelopmentEvent],
+    decision_text: str,
+) -> bool:
+    """Separate mere file-change observation from claim-supporting diff (PR2 2.2)."""
+    if _is_comment_only_diff(diff_text, path=path):
+        return False
+    tokens = _content_tokens_for_diff(path=path, events=events, decision_text=decision_text)
+    additions = "\n".join(
+        line[1:]
+        for line in diff_text.splitlines()
+        if line.startswith("+")
+        and not line.startswith("+++ ")
+        and not line[1:].lstrip().startswith(("#", "//", "/*", "*"))
+    )
+    added_tokens = {
+        part.lower()
+        for token in _TOKEN_RE.findall(additions)
+        for part in (token, *_TOKEN_RE.findall(_CAMEL_SPLIT_RE.sub(" ", token).replace("_", " ")))
+    }
+    return bool(tokens & added_tokens)
+
+
+def _classify_test_verification(
+    db: Session,
+    *,
+    project_id: str,
+    verify_events: Sequence[DevelopmentEvent],
+) -> tuple[str, list[str], str]:
+    """Classify test execution & pass/fail strictly from test result records (PR2 2.2).
+
+    A bare tool call (`[도구 호출: Bash]`), SHA mention, or test-file diff never confirms
+    test execution or pass. Returns (outcome, evidence_ids, reason) where outcome is one of
+    'PASSED', 'FAILED', 'CONFLICT', or 'UNVERIFIED'.
+    """
+    if not verify_events:
+        return "UNVERIFIED", [], "테스트 실행 및 결과 레코드가 확인되지 않아 보류 상태입니다."
+    ev_ids = [ev.id for ev in verify_events]
+    rows = db.execute(
+        select(
+            EventEvidence.event_id,
+            Evidence.id,
+            Evidence.speaker_role,
+            Evidence.safe_excerpt,
+            Source.kind,
+        )
+        .join(
+            Evidence,
+            (EventEvidence.project_id == Evidence.project_id)
+            & (EventEvidence.evidence_id == Evidence.id),
+        )
+        .join(
+            Source,
+            (Evidence.project_id == Source.project_id) & (Evidence.source_id == Source.id),
+        )
+        .where(
+            EventEvidence.project_id == project_id,
+            EventEvidence.event_id.in_(ev_ids),
+        )
+    ).all()
+
+    passed_ids: list[str] = []
+    failed_ids: list[str] = []
+    for _, eid, speaker_role, excerpt, kind in rows:
+        if kind not in CONVERSATION_LOG_KINDS or speaker_role != "tool":
+            continue
+        text = (excerpt or "").strip()
+        if not text or text.startswith("[도구 호출:"):
+            continue
+        result_lines: list[str] = []
+        for line in text.splitlines():
+            line = line.strip(" =")
+            prefix, sep, result = line.partition(":")
+            if sep and _TEST_RUNNER_RE.match(prefix):
+                line = result.strip()
+            if _TEST_COUNT_LINE_RE.match(line):
+                result_lines.append(line)
+            elif line.startswith(("FAILED ", "FAIL ")):
+                failed_ids.append(eid)
+                break
+            elif line.startswith("PASS "):
+                result_lines.append("1 passed")
+        else:
+            result = "\n".join(result_lines)
+            if _TEST_FAIL_RE.search(result):
+                failed_ids.append(eid)
+            elif _TEST_PASS_RE.search(result):
+                passed_ids.append(eid)
+
+    if passed_ids and failed_ids:
+        all_ids = list(dict.fromkeys([*passed_ids, *failed_ids]))
+        return (
+            "CONFLICT",
+            all_ids,
+            "통과한 테스트 결과와 실패한 테스트 결과가 함께 관측되어 상충합니다.",
+        )
+    if failed_ids:
+        return (
+            "FAILED",
+            list(dict.fromkeys(failed_ids)),
+            "테스트 실행 결과에서 실패(FAILED)가 관측되었습니다.",
+        )
+    if passed_ids:
+        return (
+            "PASSED",
+            list(dict.fromkeys(passed_ids)),
+            "테스트 실행 결과 레코드에서 통과(PASSED)가 확인되었습니다.",
+        )
+    return (
+        "UNVERIFIED",
+        [],
+        "단순 명령 호출·SHA 언급 또는 대화 진술만 있어 테스트 실행·통과 결과를 확정할 수 없습니다.",
+    )
 
 
 def _get_or_create_git_code_source(
@@ -881,7 +1238,7 @@ def _record_code_evidence(
     src = _get_or_create_git_code_source(
         db, project_id=project_id, baseline_commit=baseline_commit, kind=kind
     )
-    masked = mask_sensitive_text(excerpt)[:400]
+    masked = mask_sensitive_text(excerpt)[:_CODE_EVIDENCE_EXCERPT_MAX_CHARS]
     ev_id = f"ev-{uuid.uuid4().hex[:12]}"
     db.add(
         Evidence(
@@ -941,25 +1298,25 @@ def _crosscheck_decision_against_repo(
     baseline_commit: str,
     allowed_scope: list[str],
     dec_events: Sequence[DevelopmentEvent],
+    decision_text: str = "",
     commit_range: int = DEFAULT_CROSSCHECK_COMMIT_RANGE,
     cache: RepoCrosscheckCache | None = None,
-    max_tool_calls: int = 4,
+    max_tool_calls: int = 6,
 ) -> _CrosscheckResult:
-    """Deterministically confirm IMPLEMENT/VERIFY events against a linked repo (TC-33, TC-56).
+    """Confirm IMPLEMENT/VERIFY events against a linked repo (TC-33, TC-56, PR2 2.2).
 
-    Only server-verified quotes and stored excerpts are scanned (never builder summaries).
-    Code evidence is registered only for a real change inside the recent `commit_range`:
-    - path: the path is in the baseline tree, a commit in range changed it, and its diff was
-      read -> `diff:<sha7>:<masked path>` (git_code). Linked to IMPLEMENT events mentioning the
-      path, and to VERIFY events only for test paths.
-    - SHA: a mentioned SHA matches a commit in range -> `commit:<sha7>` (git_commit), linked to
-      the IMPLEMENT/VERIFY events mentioning it.
-    File existence (read_code) is never evidence; quoting file content is TC-35's job
-    (read_repo_file + verify_claim support_quotes).
+    - Candidate paths and SHAs are resolved within commits reachable from `baseline_commit`.
+    - Each changed path is diffed against the touching commit's ACTUAL parent (empty tree for
+      root commits, first parent for merge commits; missing parent objects are reported as
+      HISTORY_UNAVAILABLE rather than NO_CHANGE_OBSERVED).
+    - Evidence locators preserve baseline SHA, parent SHA, target SHA, path, and diff hunk range.
+    - Mere SHA mentions, test-file-only diffs, and unrelated diffs on the same path are separated
+      from claim-supporting implementation changes.
     """
     out = _CrosscheckResult()
     impl_verify = [e for e in dec_events if e.action in {"IMPLEMENT", "VERIFY"}]
     if not impl_verify or not repo_root.is_dir() or baseline_commit == "0" * 40:
+        out.history_status = "REPO_UNAVAILABLE" if impl_verify else "NO_CHANGE_OBSERVED"
         return out
     cache = cache if cache is not None else RepoCrosscheckCache()
     effective_range = max(1, min(commit_range, _HISTORY_CALL_CAP))
@@ -972,9 +1329,14 @@ def _crosscheck_decision_against_repo(
             (EventEvidence.project_id == Evidence.project_id)
             & (EventEvidence.evidence_id == Evidence.id),
         )
+        .join(
+            Source,
+            (Evidence.project_id == Source.project_id) & (Evidence.source_id == Source.id),
+        )
         .where(
             EventEvidence.project_id == project_id,
             EventEvidence.event_id.in_(impl_ids),
+            Source.kind.in_(CONVERSATION_LOG_KINDS),
         )
     ).all()
     excerpts_by_ev: dict[str, list[str]] = {}
@@ -1004,13 +1366,16 @@ def _crosscheck_decision_against_repo(
 
     def _spend(n: int = 1) -> bool:
         if out.tool_calls + n > max_tool_calls:
+            out.history_status = "BUDGET_EXHAUSTED"
+            out.limit_reason = (
+                f"도구 호출 예산 상한({max_tool_calls}회)에 도달해 나머지 이력을 "
+                "조회하지 못했습니다."
+            )
             return False
         out.tool_calls += n
         return True
 
-    # 1) Candidate paths must exist in the baseline tree: list the candidate's own parent
-    #    directory (exact match only; listings cached across decisions, counted in budget).
-    #    Only candidates that could become evidence for some event are looked up.
+    # 1) Candidate paths must exist in the baseline tree.
     ev_paths: dict[str, set[str]] = {ev.id: set() for ev in impl_verify}
     existing_paths: list[str] = []
 
@@ -1025,12 +1390,14 @@ def _crosscheck_decision_against_repo(
         directory = _candidate_dir(cand)
         if directory not in cache.dir_files:
             if not _spend():
-                break
+                return out
             try:
                 listing = get_repository_tree(
                     ctx, path=directory, depth=1 if not directory else 64, limit=200
                 )
                 cache.dir_files[directory] = [str(f) for f in listing.get("files", [])]  # type: ignore[union-attr]
+                if listing.get("truncated"):
+                    cache.truncated_dirs.add(directory)
             except (ToolScopeError, GitRunnerError, OSError):
                 cache.dir_files[directory] = None
         if cand in set(cache.dir_files.get(directory) or []):
@@ -1038,6 +1405,11 @@ def _crosscheck_decision_against_repo(
             for ev in impl_verify:
                 if cand in ev_cands[ev.id]:
                     ev_paths[ev.id].add(cand)
+        elif cache.dir_files.get(directory) is None or directory in cache.truncated_dirs:
+            out.history_status = "HISTORY_UNAVAILABLE"
+            out.limit_reason = (
+                "기준 트리 조회 실패 또는 목록 한도로 후보 경로를 확인하지 못했습니다."
+            )
 
     def _path_targets(path: str) -> list[str]:
         test_path = is_test_path(path)
@@ -1051,7 +1423,7 @@ def _crosscheck_decision_against_repo(
     if not existing_paths and not any_sha:
         return out
 
-    # 2) Recent commits up to the baseline (cached): the confirmation range.
+    # 2) Recent commits reachable from baseline_commit (cached).
     if cache.recent_commits is None and not cache.history_failed:
         if not _spend():
             return out
@@ -1060,84 +1432,245 @@ def _crosscheck_decision_against_repo(
             cache.recent_commits = list(hist.get("commits") or [])  # type: ignore[arg-type]
         except (ToolScopeError, GitRunnerError, OSError):
             cache.history_failed = True
+    if cache.history_failed:
+        out.history_status = "HISTORY_UNAVAILABLE"
+        out.limit_reason = "기준 커밋의 Git 이력을 조회할 수 없습니다."
+        return out
+
     recent = list(cache.recent_commits or [])[:effective_range]
     out.effective_range = effective_range
+    out.inspected_commit_count = len(recent)
     recent_shas = [str(c.get("commit") or "").lower() for c in recent]
     recent_set = set(recent_shas)
     if not recent_shas:
+        out.history_status = "HISTORY_UNAVAILABLE"
+        out.limit_reason = "기준 커밋에서 도달 가능한 커밋 이력이 없습니다."
         return out
 
-    # 3) Commit SHAs mentioned in quotes/excerpts that fall inside the range (no extra call).
-    for idx, full in enumerate(recent_shas):
-        mentioning = [
-            ev.id for ev in impl_verify if any(full.startswith(s) for s in ev_shas[ev.id])
-        ]
-        if not mentioning:
-            continue
-        loc = f"commit:{full[:7]}"
-        subject = str(recent[idx].get("subject") or "")
-        _, ev_id = _record_code_evidence(
-            db,
-            project_id=project_id,
-            baseline_commit=baseline_commit,
-            locator=loc,
-            excerpt=f"commit {full[:7]} {subject}".strip(),
-            kind=SOURCE_KIND_GIT_COMMIT,
-        )
-        _link_event_code_evidence(
-            db, project_id=project_id, event_ids=mentioning, evidence_id=ev_id
-        )
-        out.confirmed_locators.append(loc)
+    # 3) Resolve mentioned SHAs uniquely within reachable commits (candidate exploration only).
+    #    SHA mention alone never confirms implementation or test pass (PR2 2.2).
+    for ev in impl_verify:
+        for short_sha in sorted(ev_shas[ev.id]):
+            matches = [full for full in recent_shas if full.startswith(short_sha)]
+            if len(matches) > 1:
+                out.interpretation_notes.append(
+                    f"언급된 SHA({short_sha})가 범위 내 여러 커밋과 일치해 모호합니다."
+                )
+            elif len(matches) == 0 and len(recent_shas) >= effective_range:
+                if out.history_status == "NO_CHANGE_OBSERVED":
+                    out.history_status = "RANGE_EXHAUSTED"
+                    out.limit_reason = (
+                        f"최근 {effective_range}개 커밋 범위에서 SHA({short_sha})를 "
+                        "찾지 못했습니다."
+                    )
 
-    # 4) Paths: a commit in range changed the path, and its diff is read.
-    history_limit = min(effective_range + 1, _HISTORY_CALL_CAP)
+    # 4) Paths: find commit in range touching path, resolve ACTUAL parent, read diff.
+    impl_only_events = [e for e in impl_verify if e.action == "IMPLEMENT"]
     for path in existing_paths:
-        if not _spend(2):
-            break
+        if not _spend(3):
+            return out
         try:
             path_hist = [
                 str(c.get("commit") or "").lower()
                 for c in (
-                    get_commit_history(ctx, path=path, limit=history_limit).get("commits") or []
+                    get_commit_history(ctx, path=path, limit=effective_range).get("commits") or []
                 )  # type: ignore[union-attr]
             ]
         except (ToolScopeError, GitRunnerError, OSError):
-            out.tool_calls -= 1  # the diff call was not made
+            out.tool_calls -= 2
+            out.history_status = "HISTORY_UNAVAILABLE"
+            out.limit_reason = (
+                f"경로({mask_sensitive_text(path)})의 커밋 이력을 조회할 수 없습니다."
+            )
             continue
         touching = [i for i, sha in enumerate(path_hist) if sha in recent_set]
         if not touching:
-            out.tool_calls -= 1  # exists but unchanged in range: no diff, no evidence
+            out.tool_calls -= 2
+            if len(recent_shas) >= effective_range and out.history_status == "NO_CHANGE_OBSERVED":
+                out.history_status = "RANGE_EXHAUSTED"
+                out.limit_reason = (
+                    f"최근 {effective_range}개 커밋 범위에서 경로({mask_sensitive_text(path)}) "
+                    "변경을 찾지 못했습니다."
+                )
             continue
-        t_idx = touching[0]
-        target = path_hist[t_idx]
-        if t_idx + 1 < len(path_hist):
-            base = path_hist[t_idx + 1]
-        elif len(path_hist) < history_limit:
-            base = _EMPTY_TREE_SHA  # the commit that added the path
+
+        target = path_hist[touching[0]]
+        try:
+            parent_info = get_commit_parents(ctx, commit_sha=target)
+        except (ToolScopeError, GitRunnerError, OSError):
+            out.tool_calls -= 1
+            out.history_status = "HISTORY_UNAVAILABLE"
+            out.limit_reason = f"커밋({target[:7]})의 부모 이력을 조회할 수 없습니다."
+            continue
+
+        if not parent_info.get("parent_available", False):
+            out.tool_calls -= 1
+            out.history_status = "HISTORY_UNAVAILABLE"
+            out.limit_reason = (
+                f"커밋({target[:7]})의 부모 객체가 저장소에 없어 diff를 확인할 수 없습니다"
+                "(shallow clone 또는 이력 부족)."
+            )
+            continue
+
+        parent_type = str(parent_info.get("parent_type") or "single")
+        selected_parent = parent_info.get("selected_parent")
+        if parent_type == "root":
+            base = _EMPTY_TREE_SHA
+            parent_label = "empty"
+            out.interpretation_notes.append(
+                f"루트 커밋({target[:7]})은 빈 트리 대비 diff를 사용했습니다."
+            )
+        elif parent_type == "merge":
+            base = str(selected_parent)
+            parent_label = base
+            parent_count = len(list(parent_info.get("parents") or []))  # type: ignore[arg-type]
+            out.interpretation_notes.append(
+                f"병합 커밋({target[:7]}, 부모 {parent_count}개)은 첫 번째 부모({base[:7]}) "
+                "기준 diff를 사용했습니다."
+            )
         else:
-            out.tool_calls -= 1  # previous change is beyond the fetched history
-            continue
+            base = str(selected_parent)
+            parent_label = base
+
         try:
             diff_res = get_git_diff(ctx, base_commit=base, target_commit=target, path=path)
         except (ToolScopeError, GitRunnerError, OSError):
+            out.history_status = "HISTORY_UNAVAILABLE"
+            out.limit_reason = f"커밋({target[:7]})의 diff를 읽을 수 없습니다."
             continue
         diff_text = str(diff_res.get("safe_diff") or "").strip()
         if diff_res.get("status") != "success" or not diff_text:
             continue
-        loc = f"diff:{target[:7]}:{mask_sensitive_text(path)}"
+
+        # A confirmed change must be quotable from the evidence that the API actually stores.
+        clipped = len(diff_text) > _CODE_EVIDENCE_EXCERPT_MAX_CHARS
+        evidence_diff = diff_text
+        if clipped:
+            evidence_diff = diff_text[:_CODE_EVIDENCE_EXCERPT_MAX_CHARS].rpartition("\n")[0]
+        hunk_range = _extract_diff_hunk_range(evidence_diff)
+        loc = (
+            f"diff:{baseline_commit}..{parent_label}..{target}:"
+            f"{mask_sensitive_text(path)}#{hunk_range}"
+        )
+        if len(loc) > 500:
+            out.history_status = "HISTORY_UNAVAILABLE"
+            out.limit_reason = "Git 근거 식별자가 저장 한도를 초과했습니다."
+            continue
         _, ev_id = _record_code_evidence(
             db,
             project_id=project_id,
             baseline_commit=baseline_commit,
             locator=loc,
-            excerpt=diff_text,
+            excerpt=evidence_diff,
         )
-        _link_event_code_evidence(
-            db, project_id=project_id, event_ids=_path_targets(path), evidence_id=ev_id
+
+        impl_targets = [ev for ev in impl_only_events if path in ev_paths.get(ev.id, set())]
+        if is_test_path(path) and not impl_targets:
+            # Test file diff alone is observed only; never confirms test execution/pass.
+            out.observed_diff_locators.append(loc)
+            continue
+
+        relevant = _is_diff_relevant_to_events(
+            evidence_diff,
+            path=path,
+            events=impl_targets or impl_verify,
+            decision_text=decision_text,
         )
-        out.confirmed_locators.append(loc)
+        if relevant and impl_targets:
+            _link_event_code_evidence(
+                db,
+                project_id=project_id,
+                event_ids=[ev.id for ev in impl_targets],
+                evidence_id=ev_id,
+            )
+            out.confirmed_locators.append(loc)
+            if out.limit_reason is None:
+                out.history_status = "COMPLETE"
+        else:
+            out.observed_diff_locators.append(loc)
+            if clipped or diff_res.get("truncated"):
+                out.history_status = "DIFF_TRUNCATED"
+                out.limit_reason = "저장 가능한 diff 발췌 범위에서 구현 지지를 확인하지 못했습니다."
+            else:
+                out.unrelated_diff_locators.append(loc)
 
     return out
+
+
+def _persist_single_claim(
+    db: Session,
+    *,
+    project_id: str,
+    baseline_commit: str,
+    run_id: str | None,
+    decision_id: str,
+    claim_kind: str,
+    statement: str,
+    verification_status: str,
+    uncertainty_reason: str | None,
+    locators: Sequence[str],
+    conflict_evidence_ids: Sequence[str] = (),
+) -> str:
+    """Persist one Claim and its verified ClaimEvidence links using shared server rules."""
+    claim_id = uuid.uuid4().hex[:16]
+    db.add(
+        Claim(
+            id=claim_id,
+            project_id=project_id,
+            statement=mask_sensitive_text(statement),
+            verification_status=verification_status,
+            uncertainty_reason=mask_sensitive_text(uncertainty_reason)
+            if uncertainty_reason
+            else None,
+            decision_id=decision_id,
+            created_run_id=run_id,
+            claim_kind=claim_kind,
+        )
+    )
+    db.flush()
+
+    if conflict_evidence_ids:
+        ref_check = verify_evidence_references(
+            db,
+            project_id=project_id,
+            baseline_commit=baseline_commit,
+            evidence_ids=list(dict.fromkeys(conflict_evidence_ids)),
+        )
+        for ev_id in ref_check.verified_evidence_ids:
+            db.add(
+                ClaimEvidence(
+                    project_id=project_id,
+                    claim_id=claim_id,
+                    evidence_id=ev_id,
+                    relation_status="contradicts",
+                )
+            )
+    else:
+        linked_ev = resolve_verified_claim_evidence(
+            db,
+            project_id=project_id,
+            baseline_commit=baseline_commit,
+            verification_status=verification_status,
+            evidence_locators=list(locators),
+        )
+        for ev_id in linked_ev:
+            db.add(
+                ClaimEvidence(
+                    project_id=project_id,
+                    claim_id=claim_id,
+                    evidence_id=ev_id,
+                    relation_status="supports",
+                )
+            )
+        clm = db.get(Claim, claim_id)
+        if clm is not None:
+            reconcile_status_with_linked_groups(
+                clm,
+                linked_groups=claim_source_groups(
+                    db, project_id=project_id, evidence_ids=linked_ev
+                ),
+            )
+    return claim_id
 
 
 def generate_decision_claims(
@@ -1151,7 +1684,7 @@ def generate_decision_claims(
     allowed_scope: list[str] | None = None,
     commit_range: int = DEFAULT_CROSSCHECK_COMMIT_RANGE,
 ) -> list[str]:
-    """Create 1 Claim per DecisionRecord using ONLY events linked to that decision (TC-32)."""
+    """Create decision / implementation / verification Claims per DecisionRecord."""
     if decision_ids is not None:
         if not decision_ids:
             return []
@@ -1187,21 +1720,61 @@ def generate_decision_claims(
                 )
             ).all()
         )
-        # Deterministic order (statement text, semantics input): conversation order first.
         dec_events = order_events_by_log_seq(db, project_id=project_id, events=dec_events)
         facts = collect_event_link_facts(
             db, project_id=project_id, event_ids=[e.id for e in dec_events]
         )
         locators_by_event = facts.locators_by_event
-        dec_locators: list[str] = [
-            loc for ev in dec_events for loc in locators_by_event.get(ev.id, [])
-        ]
-        dec_groups = set(facts.source_groups)
-        has_linked_code_evidence = facts.has_code_evidence
 
-        confirmed_code_locs: list[str] = []
-        range_note: str | None = None
-        if repo_root is not None:
+        decision_evs = [e for e in dec_events if e.action not in {"IMPLEMENT", "VERIFY"}]
+        impl_evs = [e for e in dec_events if e.action == "IMPLEMENT"]
+        verify_evs = [e for e in dec_events if e.action == "VERIFY"]
+
+        # 1) Decision recorded claim (strictly from decision-forming events)
+        dec_only_facts = collect_event_link_facts(
+            db, project_id=project_id, event_ids=[e.id for e in decision_evs]
+        )
+        dec_only_locs = [loc for ev in decision_evs for loc in locators_by_event.get(ev.id, [])]
+        dec_sem = verify_claim_semantics(
+            events=[
+                ExtractedEvent(
+                    actor=ev.actor,  # type: ignore[arg-type]
+                    action=ev.action,  # type: ignore[arg-type]
+                    summary=ev.summary,
+                    evidence_locators=locators_by_event.get(ev.id) or ["unlinked"],
+                )
+                for ev in decision_evs
+            ],
+            has_code_or_test_evidence=bool(dec_only_locs),
+            source_groups=dec_only_facts.source_groups,
+            previous_decision_id=dec.previous_id,
+        )
+        dec_actor_actions = ", ".join(
+            dict.fromkeys(f"{ev.actor}:{ev.action}" for ev in decision_evs)
+        )
+        dec_stmt = (
+            f"[결정] {dec.decision} ({dec_actor_actions})"
+            if dec_actor_actions
+            else f"[결정] {dec.decision}"
+        )
+        created_ids.append(
+            _persist_single_claim(
+                db,
+                project_id=project_id,
+                baseline_commit=baseline_commit,
+                run_id=run_id,
+                decision_id=dec.id,
+                claim_kind="decision",
+                statement=dec_stmt,
+                verification_status=dec_sem.verification_status,
+                uncertainty_reason=dec_sem.uncertainty_reason,
+                locators=dec_only_locs,
+            )
+        )
+
+        # 2) Implementation claim (strictly from IMPLEMENT events + supporting Git diffs)
+        cross = _CrosscheckResult()
+        if repo_root is not None and (impl_evs or verify_evs):
             cross = _crosscheck_decision_against_repo(
                 db,
                 project_id=project_id,
@@ -1209,87 +1782,143 @@ def generate_decision_claims(
                 baseline_commit=baseline_commit,
                 allowed_scope=allowed_scope or [],
                 dec_events=dec_events,
+                decision_text=dec.decision,
                 commit_range=commit_range,
                 cache=crosscheck_cache,
             )
-            confirmed_code_locs = cross.confirmed_locators
-            if cross.effective_range:
-                # TC-56 (4): show the confirmation range on the claim.
-                range_note = (
-                    f"저장소 교차 확인 범위: 최근 {cross.effective_range}개 커밋(기준 커밋까지)."
-                )
-            dec_locators.extend(confirmed_code_locs)
-            if confirmed_code_locs:
-                dec_groups.add(SOURCE_GROUP_GIT_CODE)
-        dec_has_code_source = has_linked_code_evidence or bool(confirmed_code_locs)
+        elif impl_evs and baseline_commit and baseline_commit != "0" * 40:
+            cross.history_status = "HISTORY_UNAVAILABLE"
+            cross.limit_reason = "현재 실행에서 기준 커밋의 저장소를 조회할 수 없습니다."
 
-        extracted_for_sem = [
-            ExtractedEvent(
-                actor=ev.actor,  # type: ignore[arg-type]
-                action=ev.action,  # type: ignore[arg-type]
-                summary=ev.summary,
-                evidence_locators=locators_by_event.get(ev.id) or ["unlinked"],
-            )
-            for ev in dec_events
+        impl_facts = collect_event_link_facts(
+            db, project_id=project_id, event_ids=[e.id for e in impl_evs]
+        )
+        impl_locs = [
+            loc
+            for ev in impl_evs
+            for loc in locators_by_event.get(ev.id, [])
+            if not loc.startswith(("diff:", "commit:", "code:"))
         ]
-        has_code_or_tool = compute_has_code_or_tool_evidence(
-            dec_events,
-            link_facts=facts,
-            has_code_source=dec_has_code_source,
-        )
-        verification = verify_claim_semantics(
-            events=extracted_for_sem,
-            has_code_or_test_evidence=has_code_or_tool,
-            source_groups=dec_groups,
-            previous_decision_id=dec.previous_id,
-        )
-        actor_actions = ", ".join(dict.fromkeys(f"{ev.actor}:{ev.action}" for ev in dec_events))
-        raw_stmt = (
-            f"[결정] {dec.decision} ({actor_actions})"
-            if actor_actions
-            else f"[결정] {dec.decision}"
-        )
-        claim_id = uuid.uuid4().hex[:16]
-        db.add(
-            Claim(
-                id=claim_id,
+        # Only supporting diffs (not unrelated diffs, not SHA-only mentions) confirm implementation.
+        supporting_diffs = list(dict.fromkeys(cross.confirmed_locators))
+        impl_groups = set(impl_facts.source_groups)
+        if supporting_diffs:
+            impl_groups.add(SOURCE_GROUP_GIT_CODE)
+        impl_all_locs = list(dict.fromkeys([*impl_locs, *supporting_diffs]))
+
+        limit_parts: list[str] = []
+        if cross.effective_range:
+            limit_parts.append(
+                f"저장소 교차 확인 범위: 최근 {cross.effective_range}개 커밋"
+                f"(조회 커밋 {cross.inspected_commit_count}개, 기준 커밋까지)."
+            )
+        if cross.limit_reason:
+            limit_parts.append(f"조회 한계({cross.history_status}): {cross.limit_reason}")
+        if cross.interpretation_notes:
+            limit_parts.extend(cross.interpretation_notes)
+        limit_note = " ".join(limit_parts) if limit_parts else None
+
+        if not impl_evs and not supporting_diffs:
+            impl_status = "UNDETERMINED"
+            impl_reason = "구현 사건 또는 관련 코드 변경이 관측되지 않아 보류 상태입니다."
+        elif supporting_diffs:
+            impl_sem = verify_claim_semantics(
+                events=[
+                    ExtractedEvent(
+                        actor=ev.actor,  # type: ignore[arg-type]
+                        action=ev.action,  # type: ignore[arg-type]
+                        summary=ev.summary,
+                        evidence_locators=locators_by_event.get(ev.id) or ["unlinked"],
+                    )
+                    for ev in impl_evs
+                ],
+                has_code_or_test_evidence=True,
+                source_groups=impl_groups,
+                previous_decision_id=dec.previous_id,
+            )
+            impl_status = impl_sem.verification_status
+            impl_reason = impl_sem.uncertainty_reason
+        elif cross.unrelated_diff_locators:
+            impl_status = "UNDETERMINED"
+            impl_reason = (
+                "대상 경로의 diff는 관측되었으나 결정·구현 내용과 무관한 변경으로 분류되어 "
+                "구현 지지로 확정하지 않았습니다."
+            )
+        else:
+            impl_status = "UNDETERMINED"
+            impl_reason = "구현 주장에 대한 관련 코드 diff 근거가 확인되지 않아 보류 상태입니다."
+
+        if limit_note:
+            impl_reason = " ".join(p for p in (impl_reason, limit_note) if p)
+        impl_observation = "관련 코드 변경 관측" if supporting_diffs else "코드 변경 확인 보류"
+
+        created_ids.append(
+            _persist_single_claim(
+                db,
                 project_id=project_id,
-                statement=mask_sensitive_text(raw_stmt),
-                verification_status=verification.verification_status,
-                uncertainty_reason=verification.uncertainty_reason,
+                baseline_commit=baseline_commit,
+                run_id=run_id,
                 decision_id=dec.id,
-                created_run_id=run_id,
-                claim_kind="decision",
+                claim_kind="implementation",
+                statement=f"[구현] {impl_observation} · {dec.decision}",
+                verification_status=impl_status,
+                uncertainty_reason=impl_reason,
+                locators=impl_all_locs,
             )
         )
-        db.flush()
-        linked_ev = resolve_verified_claim_evidence(
-            db,
-            project_id=project_id,
-            baseline_commit=baseline_commit,
-            verification_status=verification.verification_status,
-            evidence_locators=dec_locators,
+
+        # 3) Verification claim (strictly from test result records, never test-file diffs alone)
+        test_outcome, test_ev_ids, test_reason = _classify_test_verification(
+            db, project_id=project_id, verify_events=verify_evs
         )
-        for ev_id in linked_ev:
-            db.add(
-                ClaimEvidence(
-                    project_id=project_id,
-                    claim_id=claim_id,
-                    evidence_id=ev_id,
-                    relation_status="supports",
-                )
+        test_locs: list[str] = []
+        if test_ev_ids:
+            test_locs = list(
+                db.scalars(
+                    select(Evidence.locator).where(
+                        Evidence.project_id == project_id,
+                        Evidence.id.in_(test_ev_ids),
+                    )
+                ).all()
             )
-        dec_claim = db.get(Claim, claim_id)
-        if dec_claim is not None:
-            reconcile_status_with_linked_groups(
-                dec_claim,
-                linked_groups=claim_source_groups(
-                    db, project_id=project_id, evidence_ids=linked_ev
-                ),
+
+        if test_outcome == "PASSED":
+            ver_status = "DIRECT_OBSERVED"
+            ver_stmt = f"[검증: 통과] {dec.decision}"
+            ver_reason = test_reason
+            conflict_ids: list[str] = []
+        elif test_outcome == "FAILED":
+            ver_status = "DIRECT_OBSERVED"
+            ver_stmt = f"[검증: 실패] {dec.decision}"
+            ver_reason = test_reason
+            conflict_ids = []
+        elif test_outcome == "CONFLICT":
+            ver_status = "UNDETERMINED"
+            ver_stmt = f"[검증: 상충] {dec.decision}"
+            ver_reason = test_reason
+            conflict_ids = test_ev_ids
+        else:
+            ver_status = "UNDETERMINED"
+            ver_stmt = f"[검증: 보류] {dec.decision}"
+            ver_reason = test_reason
+            conflict_ids = []
+
+        if limit_note and test_outcome in {"UNVERIFIED", "CONFLICT"}:
+            ver_reason = " ".join(p for p in (ver_reason, limit_note) if p)
+
+        created_ids.append(
+            _persist_single_claim(
+                db,
+                project_id=project_id,
+                baseline_commit=baseline_commit,
+                run_id=run_id,
+                decision_id=dec.id,
+                claim_kind="verification",
+                statement=ver_stmt,
+                verification_status=ver_status,
+                uncertainty_reason=ver_reason,
+                locators=test_locs,
+                conflict_evidence_ids=conflict_ids,
             )
-            if range_note:
-                dec_claim.uncertainty_reason = " ".join(
-                    p for p in (dec_claim.uncertainty_reason, range_note) if p
-                )
-        created_ids.append(claim_id)
+        )
     return created_ids

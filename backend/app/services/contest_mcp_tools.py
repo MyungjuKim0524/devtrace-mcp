@@ -22,6 +22,7 @@ from app.core.config import Settings
 from app.db.models import (
     AgentRun,
     Claim,
+    ClaimEvidence,
     DecisionEvent,
     DecisionRecord,
     DevelopmentEvent,
@@ -53,7 +54,11 @@ from app.security.masking import mask_sensitive_text
 from app.security.project_token import verify_project_token
 from app.services.event_ordering import order_events_by_log_seq
 from app.services.evidence_verifier import verify_evidence_references
-from app.services.quote_grounding import verify_support_quotes
+from app.services.quote_grounding import (
+    matched_quote_evidence_ids,
+    normalize_quote_text,
+    verify_support_quotes,
+)
 from app.services.repo_context import (
     resolve_crosscheck_repo_context,
     resolve_registered_repo_root,
@@ -293,6 +298,37 @@ def build_needs_review_items(
             entry["user_statements"] = revs
         d_ord = decision_order.get(de.decision_id, 10**9)
         items.append(((1 if has_review else 0, 1, d_ord, f"{de.decision_id}:{de.event_id}"), entry))
+
+    unlinked_events = db.scalars(
+        select(DevelopmentEvent)
+        .where(
+            DevelopmentEvent.project_id == project_id,
+            DevelopmentEvent.unlinked_reason.is_not(None),
+        )
+        .order_by(DevelopmentEvent.id.asc())
+    ).all()
+    if unlinked_events:
+        unlinked_reviews = _reviews_by_event(
+            db, project_id, [ev.id for ev in unlinked_events]
+        )
+        for ev in unlinked_events:
+            revs = unlinked_reviews.get(ev.id)
+            has_review = bool(revs)
+            entry = {
+                "kind": "unlinked_event",
+                "event_id": ev.id,
+                "actor": ev.actor,
+                "action": ev.action,
+                "summary": _mask(ev.summary),
+                "target_link_status": ev.target_link_status,
+                "unlinked_reason": _mask(ev.unlinked_reason or ""),
+            }
+            if has_review and revs is not None:
+                latest = revs[-1]
+                entry["review_status"] = latest["review_status"]
+                entry["review_status_label"] = latest["review_status_label"]
+                entry["user_statements"] = revs
+            items.append(((1 if has_review else 0, 1, 10**9, f"unlinked:{ev.id}"), entry))
 
     unsubmitted_windows = sum(
         1 for w in win_rows if w.status not in {"SUBMITTED", "SUBMITTED_EMPTY"}
@@ -635,10 +671,19 @@ def verify_claim_service(
                 "verdict": "REJECTED",
                 "claimed_status": claimed_status,
                 "effective_status": "UNDETERMINED",
+                "reference_valid": False,
                 "verified_evidence_ids": [],
                 "rejected_refs": list(evidence_ids),
+                "independent_source_count": 0,
+                "referenced_independent_source_count": 0,
+                "quote_grounded": False,
+                "matched_quote_evidence_ids": [],
+                "quote_independent_source_count": 0,
+                "supporting_evidence_ids": [],
+                "supporting_independent_source_count": 0,
                 "reasons": ["프로젝트를 찾을 수 없습니다."],
                 "semantic_support_checked": False,
+                "semantic_support_status": "NOT_CHECKED",
                 "notice": _SEMANTIC_NOTICE,
             },
             max_chars=settings.mcp_max_response_chars,
@@ -653,10 +698,19 @@ def verify_claim_service(
                 "verdict": "REJECTED",
                 "claimed_status": claimed_status,
                 "effective_status": "UNDETERMINED",
+                "reference_valid": False,
                 "verified_evidence_ids": [],
                 "rejected_refs": list(evidence_ids),
+                "independent_source_count": 0,
+                "referenced_independent_source_count": 0,
+                "quote_grounded": False,
+                "matched_quote_evidence_ids": [],
+                "quote_independent_source_count": 0,
+                "supporting_evidence_ids": [],
+                "supporting_independent_source_count": 0,
                 "reasons": ["지원하지 않는 검증 상태 라벨입니다."],
                 "semantic_support_checked": False,
+                "semantic_support_status": "NOT_CHECKED",
                 "notice": _SEMANTIC_NOTICE,
             },
             max_chars=settings.mcp_max_response_chars,
@@ -676,16 +730,25 @@ def verify_claim_service(
                 "verdict": "REJECTED",
                 "claimed_status": claimed_status,
                 "effective_status": "UNDETERMINED",
+                "reference_valid": False,
                 "verified_evidence_ids": ref_res.verified_evidence_ids,
                 "rejected_refs": ref_res.rejected_refs,
+                "independent_source_count": 0,
+                "referenced_independent_source_count": 0,
+                "quote_grounded": False,
+                "matched_quote_evidence_ids": [],
+                "quote_independent_source_count": 0,
+                "supporting_evidence_ids": [],
+                "supporting_independent_source_count": 0,
                 "reasons": [ref_res.reason or "근거 참조 검증에 실패했습니다."],
                 "semantic_support_checked": False,
+                "semantic_support_status": "NOT_CHECKED",
                 "notice": _SEMANTIC_NOTICE,
             },
             max_chars=settings.mcp_max_response_chars,
         )
 
-    # Check independent source group count for CORROBORATED consistency (TC-28)
+    # Layer 1: Validated references metadata
     src_rows = db.execute(
         select(Source.id, Source.kind, Evidence.id, Evidence.locator, Evidence.safe_excerpt)
         .join(Evidence, Evidence.source_id == Source.id)
@@ -694,12 +757,10 @@ def verify_claim_service(
             Evidence.id.in_(ref_res.verified_evidence_ids),
         )
     ).all()
-    independent_groups = {
-        group
-        for _, kind, _, _, _ in src_rows
-        if (group := source_independence_group(kind)) is not None
-    }
-    distinct_kinds = {kind for _, kind, _, _, _ in src_rows}
+    kind_by_ev = {ev_id: kind for _, kind, ev_id, _, _ in src_rows}
+    group_by_ev = {ev_id: source_independence_group(kind) for ev_id, kind in kind_by_ev.items()}
+    referenced_groups = {g for g in group_by_ev.values() if g is not None}
+    distinct_kinds = set(kind_by_ev.values())
     excerpts_by_id = {ev_id: (excerpt or "") for _, _, ev_id, _, excerpt in src_rows}
     has_untrusted_doc = any(
         _is_untrusted_repo_content(kind, loc) for _, kind, _, loc, _ in src_rows
@@ -709,42 +770,12 @@ def verify_claim_service(
         for _, kind, _, loc, _ in src_rows
     )
 
-    claimed_status = normalized_status
-    reasons: list[str] = []
-    if used_alias is not None:
-        reasons.append(
-            f"상태 라벨 {used_alias}는 하위 호환 별칭이며 표준 라벨 {normalized_status}로 "
-            "정규화했습니다."
-        )
-    verdict = "VERIFIED"
-    effective_status = claimed_status
-    if claimed_status == "CORROBORATED" and len(independent_groups) < 2:
-        verdict = "DOWNGRADED"
-        if distinct_kinds <= (CONVERSATION_LOG_KINDS | {SOURCE_KIND_USER_STATEMENT}):
-            effective_status = "INFERRED"
-        else:
-            effective_status = "DIRECT_OBSERVED"
-        reasons.append(
-            "CORROBORATED 상태는 서로 다른 2개 이상의 독립 출처군"
-            "(대화 로그·git 코드/커밋·저장소 문서 등) 근거가 필요해 "
-            f"{effective_status}로 하향 조정되었습니다."
-        )
-
+    # Layer 2: Quote grounding (independent source count for quotes uses matched quote IDs only)
     quote_grounded = False
     quote_results: list[dict[str, Any]] = []
-    if not support_quotes:
-        # TC-53 (ADR-024 decision 4): DIRECT_OBSERVED/CORROBORATED need verbatim quotes.
-        # Omitted (None) or empty quotes downgrade to INFERRED; when TC-28 already downgraded,
-        # the lower of the two statuses is kept (INFERRED is the lower one in both cases).
-        if claimed_status in _QUOTE_REQUIRED_STATUSES:
-            verdict = "DOWNGRADED"
-            effective_status = _lower_status(effective_status, "INFERRED")
-            reasons.append(
-                "QUOTE_NOT_PROVIDED: 원문 인용(support_quotes)이 제공되지 않아 "
-                f"{claimed_status} 주장을 서버가 대조할 수 없으므로 "
-                f"{effective_status}로 하향 조정되었습니다."
-            )
-    else:
+    quote_err: str | None = None
+    matched_quote_ids: list[str] = []
+    if support_quotes:
         quote_grounded, quote_results, quote_err = verify_support_quotes(
             support_quotes=support_quotes,
             excerpts_by_id=excerpts_by_id,
@@ -752,19 +783,194 @@ def verify_claim_service(
             max_chars=settings.quote_max_chars,
             max_count=settings.quote_max_count,
         )
-        if not quote_grounded and effective_status in {"DIRECT_OBSERVED", "CORROBORATED"}:
-            verdict = "DOWNGRADED"
-            effective_status = "INFERRED"
-            reasons.append(
-                f"원문 인용(support_quotes) 대조 실패({quote_err})로 "
-                "INFERRED로 하향 조정되었습니다."
-            )
+        matched_quote_ids = matched_quote_evidence_ids(quote_results)
+    quoted_groups = {
+        group_by_ev[eid] for eid in matched_quote_ids if group_by_ev.get(eid) is not None
+    }
+    quoted_kinds = {kind_by_ev[eid] for eid in matched_quote_ids if eid in kind_by_ev}
+    quote_independent_source_count = len(quoted_groups)
 
+    # Layer 3: Semantic support & conflict check (reuse stored claim only on exact match)
+    claim_row: Claim | None = None
+    semantic_support_checked = False
+    semantic_support_status = "NOT_CHECKED"
+    supporting_evidence_ids: list[str] = []
+    semantic_reason: str | None = None
+    if claim_id:
+        claim_row = db.scalar(
+            select(Claim).where(Claim.project_id == project_id, Claim.id == claim_id)
+        )
+        if claim_row is not None:
+            ce_rows = db.scalars(
+                select(ClaimEvidence).where(
+                    ClaimEvidence.project_id == project_id,
+                    ClaimEvidence.claim_id == claim_row.id,
+                )
+            ).all()
+            conflict_links = [
+                ce for ce in ce_rows if ce.relation_status in {"contradicts", "conflicts"}
+            ]
+            support_ev_ids = {
+                ce.evidence_id for ce in ce_rows if ce.relation_status == "supports"
+            }
+            has_conflict = bool(conflict_links) or (
+                claim_row.verification_status == "UNDETERMINED"
+                and "충돌" in (claim_row.uncertainty_reason or "")
+            )
+            run_row = (
+                db.get(AgentRun, claim_row.created_run_id) if claim_row.created_run_id else None
+            )
+            snapshot_matches = not claim_row.created_run_id or (
+                run_row is not None and run_row.baseline_commit == proj.baseline_commit
+            )
+            statement_matches = (
+                normalize_quote_text(statement) == normalize_quote_text(claim_row.statement)
+            )
+            evidence_matches = (
+                bool(support_ev_ids)
+                and set(ref_res.verified_evidence_ids) == support_ev_ids
+            )
+            if not statement_matches or not snapshot_matches:
+                semantic_reason = (
+                    "CLAIM_MISMATCH: 저장된 주장 문장 또는 기준 커밋이 일치하지 않아 "
+                    "기존 판정을 재사용할 수 없습니다."
+                )
+            elif (
+                claim_row.claim_kind == "summary"
+                and run_row is not None
+                and run_row.mode == "builder_extraction"
+                and claim_row.statement == run_row.goal
+            ):
+                semantic_reason = (
+                    "SUMMARY_SCOPE_ONLY: 조사 목표 요약은 분석 범위를 나타내며 "
+                    "사실 판정은 결정별 근거를 확인해야 합니다."
+                )
+            elif has_conflict:
+                semantic_support_checked = True
+                semantic_support_status = "CONFLICT"
+                semantic_reason = (
+                    "EVIDENCE_CONFLICT: 상충하는 근거가 있어 상위 상태를 유지할 수 없으므로 "
+                    "UNDETERMINED로 처리되었습니다."
+                )
+            elif claim_row.verification_status == "UNDETERMINED":
+                semantic_support_checked = True
+                semantic_support_status = "UNSUPPORTED"
+                semantic_reason = (
+                    "STORED_CLAIM_UNDETERMINED: 저장된 주장이 판단 불가(UNDETERMINED) "
+                    "상태이므로 상위 상태를 부여할 수 없습니다."
+                )
+            elif evidence_matches:
+                semantic_support_checked = True
+                semantic_support_status = "SUPPORTED"
+                supporting_evidence_ids = [
+                    eid for eid in ref_res.verified_evidence_ids if eid in support_ev_ids
+                ]
+            else:
+                semantic_reason = (
+                    "CLAIM_MISMATCH: 저장된 주장과 근거 목록이 일치하지 않아 "
+                    "재사용할 수 없으며, 의미 지지를 확인할 수 없어 "
+                    "UNDETERMINED로 보수 처리되었습니다."
+                )
+        else:
+            semantic_reason = (
+                "CLAIM_NOT_FOUND: 해당 claim_id를 찾을 수 없어 의미 지지를 확인할 수 없으므로 "
+                "UNDETERMINED로 보수 처리되었습니다."
+            )
+    else:
+        semantic_reason = (
+            "SEMANTIC_SUPPORT_UNVERIFIED: 임의 자유문에 대해서는 서버가 의미 지지를 결정적으로 "
+            "확인할 수 없어 UNDETERMINED로 보수 처리되었습니다."
+        )
+
+    claimed_status = normalized_status
+    reasons: list[str] = []
+    verdict = "VERIFIED"
+    effective_status = claimed_status
+
+    if claimed_status == "USER_STATEMENT":
+        semantic_support_status = "USER_STATEMENT"
+        supporting_evidence_ids = [
+            eid
+            for eid in ref_res.verified_evidence_ids
+            if kind_by_ev.get(eid) == SOURCE_KIND_USER_STATEMENT
+        ]
+    elif claimed_status == "UNDETERMINED":
+        if semantic_support_status == "CONFLICT" and semantic_reason:
+            reasons.append(semantic_reason)
+    else:
+        if semantic_support_status == "CONFLICT":
+            verdict = "DOWNGRADED"
+            effective_status = "UNDETERMINED"
+            if semantic_reason:
+                reasons.append(semantic_reason)
+        elif claimed_status in _QUOTE_REQUIRED_STATUSES:
+            if semantic_support_status in {"NOT_CHECKED", "UNSUPPORTED"}:
+                verdict = "DOWNGRADED"
+                effective_status = _lower_status(effective_status, "UNDETERMINED")
+                if semantic_reason:
+                    reasons.append(semantic_reason)
+            elif (
+                semantic_support_status == "SUPPORTED"
+                and claim_row is not None
+                and _STATUS_RANK.get(claim_row.verification_status, 0)
+                < _STATUS_RANK.get(effective_status, 0)
+            ):
+                verdict = "DOWNGRADED"
+                effective_status = _lower_status(effective_status, claim_row.verification_status)
+                reasons.append(
+                    f"저장된 주장의 검증 상태({claim_row.verification_status})를 초과할 수 없어 "
+                    f"{effective_status}로 하향 조정되었습니다."
+                )
+
+        if claimed_status in _QUOTE_REQUIRED_STATUSES:
+            if not support_quotes:
+                verdict = "DOWNGRADED"
+                effective_status = _lower_status(effective_status, "INFERRED")
+                reasons.append(
+                    "QUOTE_NOT_PROVIDED: 원문 인용(support_quotes)이 제공되지 않아 "
+                    f"{claimed_status} 주장을 서버가 대조할 수 없으므로 "
+                    f"{effective_status}로 하향 조정되었습니다."
+                )
+            elif not quote_grounded:
+                verdict = "DOWNGRADED"
+                effective_status = _lower_status(effective_status, "INFERRED")
+                reasons.append(
+                    f"원문 인용(support_quotes) 대조 실패({quote_err})로 "
+                    f"{effective_status}로 하향 조정되었습니다."
+                )
+
+        if claimed_status == "CORROBORATED":
+            groups_for_corrob = quoted_groups if support_quotes else referenced_groups
+            kinds_for_corrob = quoted_kinds if support_quotes else distinct_kinds
+            if len(groups_for_corrob) < 2:
+                verdict = "DOWNGRADED"
+                target = (
+                    "INFERRED"
+                    if kinds_for_corrob <= (CONVERSATION_LOG_KINDS | {SOURCE_KIND_USER_STATEMENT})
+                    else "DIRECT_OBSERVED"
+                )
+                effective_status = _lower_status(effective_status, target)
+                reasons.append(
+                    "CORROBORATED 상태는 인용이 일치한 서로 다른 2개 이상의 독립 출처군"
+                    "(대화 로그·git 코드/커밋·저장소 문서 등) 근거가 필요해 "
+                    f"{effective_status}로 하향 조정되었습니다."
+                )
+
+    if used_alias is not None:
+        reasons.append(
+            f"상태 라벨 {used_alias}는 하위 호환 별칭이며 표준 라벨 {normalized_status}로 "
+            "정규화했습니다."
+        )
     if has_instruction_doc:
         reasons.append(
             "에이전트 지침 파일 근거는 'AI 도구에 준 지침이 있었다'는 사실까지만 지지하며, "
             "실제 행동 귀속은 계속 UNDETERMINED입니다(C01)."
         )
+
+    supporting_groups = {
+        group_by_ev[eid] for eid in supporting_evidence_ids if group_by_ev.get(eid) is not None
+    }
+    supporting_independent_source_count = len(supporting_groups)
 
     payload: dict[str, Any] = {
         "project_id": project_id,
@@ -773,27 +979,30 @@ def verify_claim_service(
         "verdict": verdict,
         "claimed_status": claimed_status,
         "effective_status": effective_status,
+        "reference_valid": True,
         "verified_evidence_ids": ref_res.verified_evidence_ids,
         "rejected_refs": [],
-        "independent_source_count": len(independent_groups),
+        "independent_source_count": quote_independent_source_count,
+        "referenced_independent_source_count": len(referenced_groups),
         "quote_grounded": quote_grounded,
+        "matched_quote_evidence_ids": matched_quote_ids,
+        "quote_independent_source_count": quote_independent_source_count,
         "quote_results": quote_results,
+        "supporting_evidence_ids": supporting_evidence_ids,
+        "supporting_independent_source_count": supporting_independent_source_count,
         "reasons": reasons,
-        "semantic_support_checked": False,
+        "semantic_support_checked": semantic_support_checked,
+        "semantic_support_status": semantic_support_status,
         "notice": _SEMANTIC_NOTICE,
     }
     if has_untrusted_doc:
         payload["untrusted_content"] = True
         payload["untrusted_notice"] = _UNTRUSTED_CONTENT_NOTICE
-    if claim_id:
-        claim_row = db.scalar(
-            select(Claim).where(Claim.project_id == project_id, Claim.id == claim_id)
+    if claim_id and claim_row is not None:
+        payload["created_run_id"] = claim_row.created_run_id
+        payload["claim_scope_notice"] = (
+            "주장의 검증 상태는 해당 실행(created_run_id)에서 새로 분석한 사건 기준입니다."
         )
-        if claim_row is not None:
-            payload["created_run_id"] = claim_row.created_run_id
-            payload["claim_scope_notice"] = (
-                "주장의 검증 상태는 해당 실행(created_run_id)에서 새로 분석한 사건 기준입니다."
-            )
         claim_reviews = _reviews_by_claim(db, project_id, [claim_id]).get(claim_id)
         if claim_reviews:
             payload["user_statements"] = claim_reviews

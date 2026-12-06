@@ -203,6 +203,20 @@ def get_learning_session_contest(
         return _error(exc.code, exc.message)
     expires = view.get("retention_expires_at")
     view["retention_expires_at"] = expires.isoformat() if isinstance(expires, datetime) else None
+    # Single-turn builder runs (Playground / marketplace web) do not remember the question that
+    # start_learning_session returned, so the current question keeps its text and decision link;
+    # the other questions stay compact to fit the response cap.
+    current_qid = (view.get("states") or {}).get("current_question_id")
+    current = next((q for q in view["questions"] if q["question_id"] == current_qid), None)
+    view["current_question"] = (
+        {
+            **_compact_question(current),
+            "question": current["question"],
+            "decision_id": (current.get("grounding") or {}).get("decision_id"),
+        }
+        if current is not None
+        else None
+    )
     view["questions"] = [_compact_question(q) for q in view["questions"]]
     for att in view["recent_attempts"]:
         created = att.get("created_at")

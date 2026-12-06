@@ -166,6 +166,11 @@ class DevelopmentEvent(Base):
     attempt_count: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1, server_default="1"
     )
+    target_decision_event_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    batch_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    target_link_quote: Mapped[str | None] = mapped_column(Text, nullable=True)
+    target_link_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    unlinked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class EventEvidence(Base):
@@ -466,6 +471,7 @@ class ExtractionWindow(Base):
         DateTime(timezone=True), nullable=False, default=_utc_now
     )
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    submission_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class LearningSession(Base):

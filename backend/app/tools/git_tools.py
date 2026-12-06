@@ -166,3 +166,42 @@ def get_git_diff(
         "safe_diff": masked[:max_chars],
         "truncated": len(masked) > max_chars,
     }
+
+
+def get_commit_parents(
+    ctx: ToolScopeContext,
+    *,
+    commit_sha: str,
+) -> dict[str, object]:
+    """Return actual parents of `commit_sha` and whether the selected parent object exists."""
+    if ctx.repo_root is None:
+        raise ToolScopeError("Repository root is not configured.")
+    if not _SHA_RE.match(commit_sha):
+        raise GitRunnerError("commit_sha must be a valid commit SHA.")
+    # A shallow boundary is treated as a root by rev-list, but its commit headers retain parents.
+    raw = run_git(ctx.repo_root, "cat-file", ["commit", commit_sha])
+    headers = raw.partition("\n\n")[0].splitlines()
+    parents = [line.removeprefix("parent ") for line in headers if line.startswith("parent ")]
+    if not parents:
+        return {
+            "status": "success",
+            "commit": commit_sha,
+            "parents": [],
+            "parent_type": "root",
+            "selected_parent": None,
+            "parent_available": True,
+        }
+    selected = parents[0]
+    parent_available = True
+    try:
+        run_git(ctx.repo_root, "cat-file", ["-e", f"{selected}^{{commit}}"])
+    except GitRunnerError:
+        parent_available = False
+    return {
+        "status": "success",
+        "commit": commit_sha,
+        "parents": parents,
+        "parent_type": "merge" if len(parents) > 1 else "single",
+        "selected_parent": selected,
+        "parent_available": parent_available,
+    }

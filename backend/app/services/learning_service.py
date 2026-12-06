@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import REPO_ROOT, Settings
 from app.db.models import (
+    DecisionEvent,
     DecisionRecord,
     DevelopmentEvent,
     EventEvidence,
@@ -142,6 +143,38 @@ def _resolve_local_repo_root(project: Project, settings: Settings) -> Path | Non
     return None
 
 
+# Trailing Korean particles. Expected points are matched as substrings of the learner's answer,
+# so "A안으로" in grounded text never matched "A안을" in an answer; stripping the particle keeps
+# the concept ("A안") and only makes matching more lenient, never stricter.
+_KOREAN_PARTICLES: tuple[str, ...] = (
+    "으로",
+    "에서",
+    "에게",
+    "까지",
+    "부터",
+    "하고",
+    "을",
+    "를",
+    "은",
+    "는",
+    "이",
+    "가",
+    "에",
+    "의",
+    "와",
+    "과",
+    "로",
+    "도",
+)
+
+
+def _strip_korean_particle(token: str) -> str:
+    for particle in _KOREAN_PARTICLES:
+        if token.endswith(particle) and len(token) - len(particle) >= 2:
+            return token[: -len(particle)]
+    return token
+
+
 def _extract_keywords(text: str, *, limit: int = 4) -> list[str]:
     """Deterministically extract short non-trivial concept tokens from grounded text."""
     stopwords = {
@@ -165,8 +198,8 @@ def _extract_keywords(text: str, *, limit: int = 4) -> list[str]:
         "위해",
     }
     tokens: list[str] = []
-    for raw in text.replace("/", " ").replace(":", " ").replace(",", " ").split():
-        cleaned = raw.strip(".,()[]{}\"'`~!?")
+    for raw in text.replace("/", " ").replace(":", " ").replace(",", " ").replace("·", " ").split():
+        cleaned = _strip_korean_particle(raw.strip(".,()[]{}\"'`~!?"))
         if len(cleaned) >= 2 and cleaned.lower() not in stopwords and cleaned not in tokens:
             tokens.append(cleaned)
         if len(tokens) >= limit:
@@ -216,6 +249,73 @@ def _emit_learning_trace(
     sink.emit(event)
 
 
+_RATIONALE_RELATIONS = frozenset({"alternative", "constraint"})
+
+
+def _rank_decisions_with_grounding(
+    db: Session, *, project_id: str, limit: int = 20
+) -> tuple[list[DecisionRecord], dict[str, dict[str, Any]]]:
+    """Return decisions ordered for L5 questions plus the evidence linked to each decision.
+
+    Decisions with linked evidence come first (a trade-off question needs something to grade
+    against), keeping a deterministic id order inside each group (the old query had no ORDER BY).
+    For each decision the evidence of its linked events is collected with the rationale
+    (alternative/constraint) evidence first, in log order.
+    """
+    decisions = db.scalars(
+        select(DecisionRecord)
+        .where(DecisionRecord.project_id == project_id)
+        .order_by(DecisionRecord.id.asc())
+        .limit(limit)
+    ).all()
+    grounding: dict[str, dict[str, Any]] = {
+        d.id: {"event_ids": [], "evidence_ids": [], "rationale_text": ""} for d in decisions
+    }
+    if not decisions:
+        return [], grounding
+    rows = db.execute(
+        select(
+            DecisionEvent.decision_id,
+            DecisionEvent.event_id,
+            DecisionEvent.relation_type,
+            Evidence.id,
+            Evidence.safe_excerpt,
+        )
+        .join(
+            EventEvidence,
+            (EventEvidence.project_id == DecisionEvent.project_id)
+            & (EventEvidence.event_id == DecisionEvent.event_id),
+        )
+        .join(
+            Evidence,
+            (Evidence.project_id == EventEvidence.project_id)
+            & (Evidence.id == EventEvidence.evidence_id),
+        )
+        .where(
+            DecisionEvent.project_id == project_id,
+            DecisionEvent.decision_id.in_([d.id for d in decisions]),
+        )
+        .order_by(Evidence.seq.asc(), Evidence.id.asc())
+    ).all()
+    rationale: dict[str, list[tuple[str, str]]] = {d.id: [] for d in decisions}
+    other: dict[str, list[str]] = {d.id: [] for d in decisions}
+    for decision_id, event_id, relation, evidence_id, excerpt in rows:
+        g = grounding[decision_id]
+        if event_id not in g["event_ids"]:
+            g["event_ids"].append(event_id)
+        if relation in _RATIONALE_RELATIONS:
+            rationale[decision_id].append((evidence_id, excerpt or ""))
+        else:
+            other[decision_id].append(evidence_id)
+    for d in decisions:
+        g = grounding[d.id]
+        ordered = [eid for eid, _ in rationale[d.id]] + other[d.id]
+        g["evidence_ids"] = list(dict.fromkeys(ordered))
+        g["rationale_text"] = " ".join(text for _, text in rationale[d.id][:2])
+    ranked = sorted(decisions, key=lambda d: 0 if grounding[d.id]["evidence_ids"] else 1)
+    return ranked, grounding
+
+
 def _build_question_candidates(
     db: Session,
     settings: Settings,
@@ -256,9 +356,7 @@ def _build_question_candidates(
     ev_by_id = {ev.id: ev for ev in evidences}
     default_eids = [ev.id for ev in evidences[:_MAX_EVIDENCE_PER_ANSWER]]
 
-    decisions = db.scalars(
-        select(DecisionRecord).where(DecisionRecord.project_id == project.id).limit(5)
-    ).all()
+    decisions, decision_grounding = _rank_decisions_with_grounding(db, project_id=project.id)
 
     local_files: list[str] = []
     repo_root = _resolve_local_repo_root(project, settings)
@@ -415,22 +513,40 @@ def _build_question_candidates(
 
     # L5: Decision tradeoff + bounded what_if (max 2 per decision)
     for dec in decisions[:2]:
+        grounding = decision_grounding[dec.id]
+        alts = [str(a).strip() for a in (dec.alternatives or []) if str(a).strip()]
+        constraints = [str(c).strip() for c in (dec.constraints or []) if str(c).strip()]
+        # The question asks *why* this decision was chosen, so expected points come from the
+        # recorded reasons (excerpts of the alternative/constraint events, then the alternative
+        # and constraint summaries) and the decision itself. The problem text is left out: it is
+        # linked by extraction order and can belong to another request (O-31), which made a
+        # correct, grounded reason grade as NEEDS_LEARNING.
         expected = _extract_keywords(
-            f"{dec.problem} {dec.decision} {' '.join(dec.constraints)}", limit=4
+            " ".join(
+                [
+                    grounding["rationale_text"],
+                    " ".join(alts),
+                    " ".join(constraints),
+                    dec.decision,
+                ]
+            ),
+            limit=4,
         ) or ["결정"]
+        alt_text = ", ".join(alts[:2]) if alts else "다른 선택지"
         candidates.append(
             {
                 "question_key": _question_key(project.id, "L5", f"tradeoff:{dec.id}"),
                 "level": "L5",
                 "scope": "decision_tradeoff",
                 "question_text": (
-                    f"[{mask_sensitive_text(dec.problem[:100])}] 문제에서 "
-                    f"'{mask_sensitive_text(dec.decision[:80])}' 결정을 선택한 이유와 "
-                    "트레이드오프는 무엇인가요?"
+                    f"'{mask_sensitive_text(dec.decision[:80])}' 결정을 선택한 이유는 무엇이고, "
+                    f"'{mask_sensitive_text(alt_text[:100])}'와 비교한 트레이드오프는 무엇인가요?"
                 ),
                 "grounding_snapshot": {
-                    "evidence_ids": default_eids[:_MAX_EVIDENCE_PER_ANSWER],
-                    "event_ids": [],
+                    "evidence_ids": (grounding["evidence_ids"] or default_eids)[
+                        :_MAX_EVIDENCE_PER_ANSWER
+                    ],
+                    "event_ids": grounding["event_ids"],
                     "decision_id": dec.id,
                     "files": [],
                     "expected_points": [mask_sensitive_text(p) for p in expected],
@@ -453,8 +569,8 @@ def _build_question_candidates(
                         "바꿔야 할까요?"
                     ),
                     "grounding_snapshot": {
-                        "evidence_ids": default_eids[:2],
-                        "event_ids": [],
+                        "evidence_ids": (grounding["evidence_ids"] or default_eids)[:2],
+                        "event_ids": grounding["event_ids"],
                         "decision_id": dec.id,
                         "files": [],
                         "expected_points": _extract_keywords(f"{cond} {dec.decision}", limit=2)

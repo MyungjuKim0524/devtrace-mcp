@@ -875,7 +875,9 @@ def register_public_repo_service(
     )
 
 
-def attach_completed_repo_link(db: Session, settings: Settings, project: Project) -> bool:
+def attach_completed_repo_link(
+    db: Session, settings: Settings, project: Project, *, commit: bool = True
+) -> bool:
     """Attach a finished Path B clone to a private project created while it was still cloning.
 
     `create_private_project` returns `repo_link_status=PENDING` instead of blocking past the
@@ -911,9 +913,47 @@ def attach_completed_repo_link(db: Session, settings: Settings, project: Project
             continue
         project.baseline_commit = pub.baseline_commit
         project.allowed_scope = list(pub.allowed_scope or [])
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
         return True
     return False
+
+
+def resolve_private_repo_link_status(
+    db: Session,
+    project: Project,
+    *,
+    repo_root: Path | None,
+) -> str:
+    """Return NONE, CONNECTED, PENDING, RUNNING, or FAILED for a private project's repo link."""
+    if project.source_type != "private_log" or not project.repository_ref:
+        return "NONE"
+    if (
+        repo_root is not None
+        and project.baseline_commit
+        and project.baseline_commit != _NULL_COMMIT
+    ):
+        return "CONNECTED"
+    repo_key = _normalize_github_repo_key(project.repository_ref or "")
+    if repo_key is None:
+        return "FAILED"
+    jobs = db.scalars(
+        select(RegistrationJob).order_by(
+            RegistrationJob.updated_at.desc(), RegistrationJob.created_at.desc()
+        )
+    ).all()
+    for job in jobs:
+        if _normalize_github_repo_key(job.repository_url) != repo_key:
+            continue
+        if job.status in {"PENDING", "RUNNING"}:
+            return job.status
+        if job.status in {"FAILED", "REJECTED"}:
+            return "FAILED"
+        if job.status == "COMPLETED":
+            return "CONNECTED" if repo_root is not None else "FAILED"
+    return "PENDING"
 
 
 def resolve_private_project_repo_context(

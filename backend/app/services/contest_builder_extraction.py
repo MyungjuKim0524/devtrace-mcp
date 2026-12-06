@@ -2,49 +2,51 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import secrets
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.orm import Session
 
-from app.agent.event_extractor import ExtractedEvent
-from app.agent.semantic_verifier import verify_claim_semantics
 from app.core.config import Settings
 from app.db.models import (
     AgentRun,
     Claim,
-    ClaimEvidence,
     DevelopmentEvent,
     EventEvidence,
     Evidence,
     ExtractionWindow,
     InvestigationJob,
+    Review,
+    Source,
 )
 from app.domain.capabilities import project_has_verified_log
 from app.domain.consent import resolve_project_consent
+from app.domain.source_kinds import CONVERSATION_LOG_KINDS
 from app.security.masking import mask_sensitive_text
 from app.services.contest_mcp_tools import resolve_accessible_project
+from app.services.contest_repo_b import resolve_private_repo_link_status
 from app.services.event_validation import validate_event_against_evidence
-from app.services.evidence_verifier import resolve_verified_claim_evidence
 from app.services.quote_grounding import check_quote_in_excerpt
 from app.services.repo_context import resolve_crosscheck_repo_context
 from app.services.run_persistence import (
     build_unanalyzed_locator_windows,
-    claim_source_groups,
-    collect_event_link_facts,
-    compute_has_code_or_tool_evidence,
     count_project_evidence_analysis,
     generate_decision_claims,
-    reconcile_status_with_linked_groups,
     rederive_project_decisions,
 )
 from app.services.window_delivery import WINDOW_DELIVERY
 from app.tools.contest_mcp_common import cap_tool_response, encode_cursor, paginate_items
 
 RUBRIC_VERSION = "extract_events.v1"
+FINALIZE_RULES_VERSION = "extract_events.v1+pr2.1"
+SUMMARY_UNCERTAINTY_REASON = (
+    "조사 목표는 분석 범위를 나타냅니다. 사실 판정은 결정별 근거를 확인하세요."
+)
 # Actor/action/speaker rules live in app.services.event_validation (TC-55, shared by all paths).
 TOOL_CALL_MARKER_NOTE = (
     "masked_text가 '[도구 호출: ...]' 형식인 항목은 본문 없이 도구 호출만 있는 메시지에 대해 "
@@ -61,6 +63,10 @@ _EXTRACTION_RUBRIC = (
     "COMPARE, CHALLENGE, DECIDE, APPROVE, REJECT, IMPLEMENT, VERIFY, REVISE 중 하나입니다. "
     "'[도구 호출: ...]' 형식의 masked_text는 서버가 생성한 표식이며 원문이 아닙니다"
     "(본문 없는 도구 호출 메시지). "
+    "APPROVE, REJECT, IMPLEMENT, VERIFY, REVISE는 대상 결정 사건을 "
+    "target_decision_event_id 또는 target_decision_locator"
+    "(같은 배치는 client_ref/target_decision_ref)로 항상 명시합니다"
+    "(target_link_quote는 선택, 미명시 시 연결 상태 UNDETERMINED 또는 미연결). "
     "조사 목표·기존 주장·결정 정보는 블라인드 원칙(S5)으로 제공하지 않습니다."
 )
 
@@ -118,9 +124,7 @@ def _issued_windows_oldest_first(db: Session, *, project_id: str) -> list[Extrac
     )
 
 
-def _submitted_locator_owner(
-    db: Session, *, project_id: str, exclude_window_id: str
-) -> set[str]:
+def _submitted_locator_owner(db: Session, *, project_id: str, exclude_window_id: str) -> set[str]:
     """Evidence IDs already owned by another SUBMITTED window (TC-50 defense)."""
     rows = db.scalars(
         select(ExtractionWindow).where(
@@ -143,9 +147,7 @@ def _count_remaining_windows(db: Session, *, project_id: str) -> int:
     return len(issued) + len(fresh)
 
 
-def _count_exhausted_windows_and_messages(
-    db: Session, *, project_id: str
-) -> tuple[int, int]:
+def _count_exhausted_windows_and_messages(db: Session, *, project_id: str) -> tuple[int, int]:
     """Return (exhausted_window_count, exhausted_message_count) for a project."""
     rows = db.scalars(
         select(ExtractionWindow).where(
@@ -188,12 +190,96 @@ def _ensure_finalize_job(
             updated_at=now,
         )
     )
-    db.commit()
     return job_id
 
 
+def _build_finalize_snapshot(
+    *,
+    submitted_windows: list[ExtractionWindow],
+    empty_submitted_windows: list[ExtractionWindow],
+    repo_ready: bool,
+    baseline_commit: str,
+    allowed_scope: list[str],
+    goal: str,
+    commit_range: int,
+) -> dict[str, Any]:
+    win_ids = sorted({w.id for w in (*submitted_windows, *empty_submitted_windows)})
+    ev_ids = sorted(
+        {
+            eid
+            for w in (*submitted_windows, *empty_submitted_windows)
+            for eid in (w.evidence_ids_json or [])
+        }
+    )
+    return {
+        "window_ids_hash": hashlib.sha256(json.dumps(win_ids).encode("utf-8")).hexdigest(),
+        "log_evidence_ids_hash": hashlib.sha256(json.dumps(ev_ids).encode("utf-8")).hexdigest(),
+        "repo_ready": repo_ready,
+        "baseline_commit": baseline_commit,
+        "allowed_scope": list(allowed_scope),
+        "goal": goal,
+        "commit_range": commit_range,
+        "rules_version": FINALIZE_RULES_VERSION,
+    }
+
+
+def _snapshot_matches(
+    previous_run: AgentRun, current_snapshot: dict[str, Any], *, compare_windows: bool = True
+) -> bool:
+    prev_snap = (previous_run.counters or {}).get("snapshot")
+    if not isinstance(prev_snap, dict):
+        return False
+    window_keys = {"window_ids_hash", "log_evidence_ids_hash"}
+    return all(
+        prev_snap.get(key) == value
+        for key, value in current_snapshot.items()
+        if compare_windows or key not in window_keys
+    )
+
+
+def _git_crosscheck_fields(*, repo_ready: bool, repo_link_status: str) -> tuple[str, str | None]:
+    if repo_ready:
+        return "COMPLETED", None
+    if repo_link_status in {"PENDING", "RUNNING"}:
+        return (
+            "PENDING_REPO_CLONE",
+            "저장소 복제 대기 중이므로 로그 기반 결과를 먼저 반환했습니다. "
+            "복제 완료 후 동일 로그로 finalize를 다시 호출하면 Git 교차 확인이 실행됩니다.",
+        )
+    if repo_link_status == "FAILED":
+        return "UNAVAILABLE", "연결된 저장소 복제에 실패하여 로그 기반 결과만 반환했습니다."
+    return "NOT_LINKED", None
+
+
+def _replace_unreviewed_summary_claims(db: Session, *, project_id: str) -> None:
+    """Delete unreviewed summary claims during snapshot recomputation, preserving reviewed ones."""
+    old_summaries = db.scalars(
+        select(Claim).where(Claim.project_id == project_id, Claim.claim_kind == "summary")
+    ).all()
+    if not old_summaries:
+        return
+    reviewed_ids = set(
+        db.scalars(
+            select(Review.claim_id).where(
+                Review.project_id == project_id, Review.claim_id.is_not(None)
+            )
+        ).all()
+    )
+    for clm in old_summaries:
+        if clm.id not in reviewed_ids:
+            db.delete(clm)
+    db.flush()
+
+
 def _reused_finalize_response(
-    db: Session, settings: Settings, *, project_id: str, run: AgentRun
+    db: Session,
+    settings: Settings,
+    *,
+    project_id: str,
+    run: AgentRun,
+    baseline_commit: str,
+    repo_link_status: str,
+    repo_ready: bool,
 ) -> dict[str, Any]:
     """Return the previous finalize result unchanged (TC-51 (1): idempotent re-call).
 
@@ -223,6 +309,9 @@ def _reused_finalize_response(
         db, project_id=project_id
     )
     ev_counts = count_project_evidence_analysis(db, project_id)
+    crosscheck_status, crosscheck_notice = _git_crosscheck_fields(
+        repo_ready=repo_ready, repo_link_status=repo_link_status
+    )
     job_id = _ensure_finalize_job(
         db,
         project_id=project_id,
@@ -231,11 +320,10 @@ def _reused_finalize_response(
             "submitted_windows": int(counters.get("submitted_windows", 0)),
             "event_count": int(counters.get("event_count", 0)),
             "decision_count": int(counters.get("decision_count", 0)),
-            "decision_claim_count": int(
-                counters.get("decision_claim_count", decision_claim_count)
-            ),
+            "decision_claim_count": int(counters.get("decision_claim_count", decision_claim_count)),
         },
     )
+    db.commit()
     return cap_tool_response(
         {
             "accepted": True,
@@ -247,6 +335,10 @@ def _reused_finalize_response(
             "mode": "finalize_builder_extraction",
             "project_id": project_id,
             "run_id": run.id,
+            "baseline_commit": baseline_commit,
+            "repo_link_status": repo_link_status,
+            "git_crosscheck_status": crosscheck_status,
+            **({"git_crosscheck_notice": crosscheck_notice} if crosscheck_notice else {}),
             "status": "COMPLETED",
             "status_label": "완료",
             "submitted_windows": int(counters.get("submitted_windows", 0)),
@@ -260,9 +352,7 @@ def _reused_finalize_response(
             **ev_counts,
             "event_count": int(counters.get("event_count", 0)),
             "decision_count": int(counters.get("decision_count", 0)),
-            "decision_claim_count": int(
-                counters.get("decision_claim_count", decision_claim_count)
-            ),
+            "decision_claim_count": int(counters.get("decision_claim_count", decision_claim_count)),
             "claim_id": summary_claim.id if summary_claim is not None else None,
             "verification_status": (
                 summary_claim.verification_status if summary_claim is not None else None
@@ -422,6 +512,150 @@ def get_log_window_service(
     return response
 
 
+_DECISION_TARGET_ACTIONS = frozenset({"APPROVE", "REJECT", "IMPLEMENT", "VERIFY", "REVISE"})
+
+
+_TARGET_REFERENCE_FIELDS = (
+    "client_ref",
+    "target_decision_event_id",
+    "target_decision_locator",
+    "target_decision_ref",
+    "target_link_locator",
+)
+
+
+def _submission_fingerprint(events: list[dict[str, Any]]) -> str | None:
+    if any(not isinstance(event, dict) for event in events):
+        return None
+    # Preserve batch order: a client_ref can only point to an earlier decision in the batch.
+    payload = json.dumps(events, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _canonical_submitted_events(
+    events: list[dict[str, Any]], *, quote_max_chars: int
+) -> list[tuple[str, str, str, str, str, str]]:
+    items: list[tuple[str, str, str, str, str, str]] = []
+    for item in events:
+        if not isinstance(item, dict):
+            return []
+        locator = str(item.get("locator") or "").strip()
+        actor = str(item.get("actor") or "").strip()
+        action = str(item.get("action") or "").strip()
+        summary = mask_sensitive_text(str(item.get("summary") or "").strip())
+        quote = mask_sensitive_text(str(item.get("quote") or ""))[:quote_max_chars]
+        link_quote = mask_sensitive_text(
+            str(item.get("target_link_quote") or item.get("link_quote") or "").strip()
+        )[:quote_max_chars]
+        items.append((locator, actor, action, summary, quote, link_quote))
+    return sorted(items)
+
+
+def _load_window_submitted_events(
+    db: Session, *, project_id: str, window: ExtractionWindow
+) -> tuple[list[str], list[tuple[str, str, str, str, str, str]], bool]:
+    rows = db.execute(
+        select(DevelopmentEvent, Evidence.locator)
+        .join(
+            EventEvidence,
+            (EventEvidence.project_id == DevelopmentEvent.project_id)
+            & (EventEvidence.event_id == DevelopmentEvent.id),
+        )
+        .join(
+            Evidence,
+            (Evidence.project_id == EventEvidence.project_id)
+            & (Evidence.id == EventEvidence.evidence_id),
+        )
+        .where(
+            DevelopmentEvent.project_id == project_id,
+            DevelopmentEvent.window_id == window.id,
+            Evidence.id.in_(window.evidence_ids_json or []),
+        )
+        .order_by(DevelopmentEvent.batch_index.asc().nulls_last(), DevelopmentEvent.id.asc())
+    ).all()
+    event_ids = list(dict.fromkeys(ev.id for ev, _ in rows))
+    canonical = sorted(
+        (
+            loc,
+            ev.actor,
+            ev.action,
+            ev.summary,
+            ev.quote_text or "",
+            ev.target_link_quote or "",
+        )
+        for ev, loc in rows
+    )
+    has_target = any(ev.target_decision_event_id for ev, _ in rows)
+    return event_ids, canonical, has_target
+
+
+def _handle_completed_window_resubmit(
+    db: Session,
+    settings: Settings,
+    *,
+    project_id: str,
+    win_row: ExtractionWindow,
+    events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if win_row.status == "SUBMITTED_EMPTY" and len(events) == 0:
+        return cap_tool_response(
+            {
+                "project_id": project_id,
+                "window_id": win_row.id,
+                "status": win_row.status,
+                "attempts": win_row.attempts,
+                "max_attempts": settings.builder_window_max_attempts,
+                "accepted_count": 0,
+                "rejected_count": 0,
+                "rejected_items": [],
+                "accepted_event_ids": [],
+                "idempotent_replay": True,
+            },
+            max_chars=settings.mcp_max_response_chars,
+        )
+    if win_row.status == "SUBMITTED" and len(events) > 0:
+        existing_ids, stored_canonical, stored_has_target = _load_window_submitted_events(
+            db, project_id=project_id, window=win_row
+        )
+        incoming_canonical = _canonical_submitted_events(
+            events, quote_max_chars=settings.quote_max_chars
+        )
+        if win_row.submission_fingerprint is not None:
+            is_replay = _submission_fingerprint(events) == win_row.submission_fingerprint
+        else:
+            # Legacy rows can prove equality only for the fields persisted in their events.
+            has_target_references = any(
+                isinstance(item, dict) and any(item.get(key) for key in _TARGET_REFERENCE_FIELDS)
+                for item in events
+            )
+            is_replay = (
+                bool(incoming_canonical)
+                and incoming_canonical == stored_canonical
+                and not has_target_references
+                and not stored_has_target
+            )
+        if is_replay:
+            return cap_tool_response(
+                {
+                    "project_id": project_id,
+                    "window_id": win_row.id,
+                    "status": win_row.status,
+                    "attempts": win_row.attempts,
+                    "max_attempts": settings.builder_window_max_attempts,
+                    "accepted_count": len(existing_ids),
+                    "rejected_count": 0,
+                    "rejected_items": [],
+                    "accepted_event_ids": existing_ids,
+                    "idempotent_replay": True,
+                },
+                max_chars=settings.mcp_max_response_chars,
+            )
+    return {
+        "error": "WINDOW_ALREADY_SUBMITTED",
+        "message": "이미 제출 완료된 창은 덮어쓸 수 없습니다(추가 전용).",
+    }
+
+
 def submit_extracted_events_service(
     db: Session,
     settings: Settings,
@@ -463,14 +697,10 @@ def submit_extracted_events_service(
     if win_row is None:
         return {"error": "WINDOW_NOT_FOUND", "message": "해당 추출 창을 찾을 수 없습니다."}
     if win_row.status in {"SUBMITTED", "SUBMITTED_EMPTY"}:
-        return {
-            "error": "WINDOW_ALREADY_SUBMITTED",
-            "message": "이미 제출 완료된 창은 덮어쓸 수 없습니다(추가 전용).",
-        }
-    if (
-        win_row.status == "EXHAUSTED"
-        or win_row.attempts >= settings.builder_window_max_attempts
-    ):
+        return _handle_completed_window_resubmit(
+            db, settings, project_id=project_id, win_row=win_row, events=events
+        )
+    if win_row.status == "EXHAUSTED" or win_row.attempts >= settings.builder_window_max_attempts:
         if win_row.status != "EXHAUSTED":
             win_row.status = "EXHAUSTED"
             db.commit()
@@ -511,11 +741,44 @@ def submit_extracted_events_service(
             "attempts": win_row.attempts,
         }
 
-    win_row.attempts += 1
     if len(events) > settings.builder_max_events_per_window:
-        if win_row.attempts >= settings.builder_window_max_attempts:
-            win_row.status = "EXHAUSTED"
+        res = db.execute(
+            update(ExtractionWindow)
+            .where(
+                ExtractionWindow.project_id == project_id,
+                ExtractionWindow.id == win_row.id,
+                ExtractionWindow.status == "ISSUED",
+                ExtractionWindow.attempts < settings.builder_window_max_attempts,
+            )
+            .values(
+                attempts=ExtractionWindow.attempts + 1,
+                status=case(
+                    (
+                        ExtractionWindow.attempts + 1 >= settings.builder_window_max_attempts,
+                        "EXHAUSTED",
+                    ),
+                    else_="ISSUED",
+                ),
+            )
+        )
+        if res.rowcount != 1:
+            db.rollback()
+            db.refresh(win_row)
+            if win_row.status in {"SUBMITTED", "SUBMITTED_EMPTY"}:
+                return _handle_completed_window_resubmit(
+                    db, settings, project_id=project_id, win_row=win_row, events=events
+                )
+            return {
+                "error": "MAX_WINDOW_ATTEMPTS_EXCEEDED",
+                "message": (
+                    f"창별 최대 제출 시도 수({settings.builder_window_max_attempts}회)를 "
+                    "초과했습니다."
+                ),
+            }
         db.commit()
+        db.refresh(win_row)
+        if win_row.status == "EXHAUSTED":
+            WINDOW_DELIVERY.forget(win_row.id)
         return {
             "error": "TOO_MANY_EVENTS",
             "message": (
@@ -539,8 +802,81 @@ def submit_extracted_events_service(
         db, project_id=project_id, exclude_window_id=win_row.id
     )
 
-    accepted_ids: list[str] = []
+    # PR1 (1.2): Validate the entire batch in memory BEFORE any DB write so mixed
+    # valid/rejected batches never persist partial events or close the window.
+    # PR2 (2.1): Pre-allocate event IDs and validate explicit target_decision_* references.
+    valid_entries: list[
+        tuple[str, Evidence, str, str, str, str, str | None, str | None, str | None]
+    ] = []
     rejected_items: list[dict[str, Any]] = []
+
+    # Pre-load existing project decisions & their log seq for cross-window target resolution.
+    db_event_seq_rows = db.execute(
+        select(EventEvidence.event_id, func.min(Evidence.seq))
+        .join(
+            Evidence,
+            (EventEvidence.project_id == Evidence.project_id)
+            & (EventEvidence.evidence_id == Evidence.id),
+        )
+        .join(
+            Source,
+            (Evidence.project_id == Source.project_id) & (Evidence.source_id == Source.id),
+        )
+        .where(
+            EventEvidence.project_id == project_id,
+            Source.kind.in_(CONVERSATION_LOG_KINDS),
+        )
+        .group_by(EventEvidence.event_id)
+    ).all()
+    db_seq_by_event: dict[str, int] = {
+        eid: int(seq) for eid, seq in db_event_seq_rows if seq is not None
+    }
+    db_loc_rows = db.execute(
+        select(DevelopmentEvent, Evidence.locator)
+        .join(
+            EventEvidence,
+            (EventEvidence.project_id == DevelopmentEvent.project_id)
+            & (EventEvidence.event_id == DevelopmentEvent.id),
+        )
+        .join(
+            Evidence,
+            (Evidence.project_id == EventEvidence.project_id)
+            & (Evidence.id == EventEvidence.evidence_id),
+        )
+        .where(DevelopmentEvent.project_id == project_id)
+    ).all()
+    db_events_by_id: dict[str, DevelopmentEvent] = {}
+    db_decisions_by_locator: dict[str, list[DevelopmentEvent]] = {}
+    db_nondecisions_by_locator: dict[str, list[DevelopmentEvent]] = {}
+    for dev_ev, dev_loc in db_loc_rows:
+        db_events_by_id[dev_ev.id] = dev_ev
+        if dev_ev.action in {"DECIDE", "REVISE"}:
+            db_decisions_by_locator.setdefault(dev_loc, []).append(dev_ev)
+        else:
+            db_nondecisions_by_locator.setdefault(dev_loc, []).append(dev_ev)
+
+    # Track same-batch decisions as we iterate in batch order.
+    # (event_id, batch_idx, seq, action, locator, target_decision_event_id)
+    batch_decisions_by_ref: dict[str, tuple[str, int, int, str, str, str | None]] = {}
+    batch_decisions_by_locator: dict[str, list[tuple[str, int, int, str, str, str | None]]] = {}
+    batch_nondecisions_by_locator: dict[str, list[int]] = {}
+    batch_parent_by_id: dict[str, str | None] = {}
+    seen_client_refs: set[str] = set()
+
+    # Pre-index all decision items in the batch so forward references report TARGET_ORDER_INVALID.
+    forward_decision_locs: dict[str, list[int]] = {}
+    forward_decision_refs: dict[str, int] = {}
+    for f_idx, f_item in enumerate(events):
+        if isinstance(f_item, dict) and str(f_item.get("action") or "").strip() in {
+            "DECIDE",
+            "REVISE",
+        }:
+            f_loc = str(f_item.get("locator") or "").strip()
+            if f_loc:
+                forward_decision_locs.setdefault(f_loc, []).append(f_idx)
+            f_ref = str(f_item.get("client_ref") or "").strip()
+            if f_ref:
+                forward_decision_refs.setdefault(f_ref, f_idx)
 
     for idx, item in enumerate(events):
         if not isinstance(item, dict):
@@ -593,19 +929,333 @@ def submit_extracted_events_service(
             rejected_items.append({"index": idx, "locator": locator, "reason": reason})
             continue
 
+        client_ref = str(item.get("client_ref") or "").strip() or None
+        if client_ref is not None:
+            if len(client_ref) > 64:
+                rejected_items.append(
+                    {"index": idx, "locator": locator, "reason": "INVALID_CLIENT_REF"}
+                )
+                continue
+            if client_ref in seen_client_refs:
+                rejected_items.append(
+                    {"index": idx, "locator": locator, "reason": "DUPLICATE_CLIENT_REF"}
+                )
+                continue
+            seen_client_refs.add(client_ref)
+
+        target_ev_id = str(item.get("target_decision_event_id") or "").strip() or None
+        target_loc = str(item.get("target_decision_locator") or "").strip() or None
+        target_ref = str(item.get("target_decision_ref") or "").strip() or None
+        target_link_quote = (
+            str(item.get("target_link_quote") or item.get("link_quote") or "").strip() or None
+        )
+        target_link_loc = str(item.get("target_link_locator") or "").strip() or None
+
+        has_any_target = any(x is not None for x in (target_ev_id, target_loc, target_ref))
+        if has_any_target and action not in _DECISION_TARGET_ACTIONS:
+            rejected_items.append(
+                {"index": idx, "locator": locator, "reason": "TARGET_NOT_ALLOWED_FOR_ACTION"}
+            )
+            continue
+        if target_link_loc and (not has_any_target or not target_link_quote):
+            rejected_items.append(
+                {"index": idx, "locator": locator, "reason": "TARGET_LINK_QUOTE_REQUIRED"}
+            )
+            continue
+
+        new_event_id = uuid.uuid4().hex[:16]
+        resolved_target_id: str | None = None
+        target_link_status: str | None = None
+        target_err: str | None = None
+
+        if has_any_target and action in _DECISION_TARGET_ACTIONS:
+            candidates_by_source: list[tuple[str, int | None, int | None]] = []
+            # 1) target_decision_event_id (DB earlier window)
+            if target_ev_id is not None:
+                db_row = db_events_by_id.get(target_ev_id)
+                if db_row is None:
+                    other_proj_row = db.get(DevelopmentEvent, target_ev_id)
+                    if other_proj_row is not None and other_proj_row.project_id != project_id:
+                        target_err = "CROSS_PROJECT_TARGET_FORBIDDEN"
+                    else:
+                        target_err = "TARGET_DECISION_NOT_FOUND"
+                elif db_row.action not in {"DECIDE", "REVISE"}:
+                    target_err = "TARGET_NOT_A_DECISION"
+                else:
+                    t_seq = db_seq_by_event.get(db_row.id)
+                    if t_seq is None or t_seq >= ev.seq:
+                        target_err = "TARGET_ORDER_INVALID"
+                    else:
+                        candidates_by_source.append((db_row.id, t_seq, None))
+
+            # 2) target_decision_ref (same-batch client_ref)
+            if target_err is None and target_ref is not None:
+                ref_match = batch_decisions_by_ref.get(target_ref)
+                if ref_match is None:
+                    if (
+                        target_ref in forward_decision_refs
+                        and forward_decision_refs[target_ref] >= idx
+                    ):
+                        target_err = "TARGET_ORDER_INVALID"
+                    else:
+                        target_err = "TARGET_DECISION_NOT_FOUND"
+                else:
+                    r_id, r_idx, r_seq, _, _, _ = ref_match
+                    if r_seq > ev.seq or r_idx >= idx:
+                        target_err = "TARGET_ORDER_INVALID"
+                    else:
+                        candidates_by_source.append((r_id, r_seq, r_idx))
+
+            # 3) target_decision_locator (same-batch or DB)
+            if target_err is None and target_loc is not None:
+                loc_matches: list[tuple[str, int | None, int | None]] = []
+                for m_id, m_idx, m_seq, _, _, _ in batch_decisions_by_locator.get(target_loc, []):
+                    loc_matches.append((m_id, m_seq, m_idx))
+                for db_d in db_decisions_by_locator.get(target_loc, []):
+                    loc_matches.append((db_d.id, db_seq_by_event.get(db_d.id), None))
+                if not loc_matches:
+                    if any(f_idx >= idx for f_idx in forward_decision_locs.get(target_loc, [])):
+                        target_err = "TARGET_ORDER_INVALID"
+                    elif (
+                        target_loc in batch_nondecisions_by_locator
+                        or target_loc in db_nondecisions_by_locator
+                    ):
+                        target_err = "TARGET_NOT_A_DECISION"
+                    else:
+                        target_err = "TARGET_DECISION_NOT_FOUND"
+                else:
+                    # Filter by order if multiple or check order
+                    ordered_matches = [
+                        (mid, mseq, midx)
+                        for mid, mseq, midx in loc_matches
+                        if (
+                            mseq is not None
+                            and (
+                                mseq < ev.seq
+                                or (mseq == ev.seq and midx is not None and midx < idx)
+                            )
+                        )
+                    ]
+                    if not ordered_matches:
+                        target_err = "TARGET_ORDER_INVALID"
+                    elif len(ordered_matches) > 1:
+                        # Ambiguous unless another explicit ref narrowed it to 1
+                        narrowed = [
+                            m
+                            for m in ordered_matches
+                            if any(m[0] == c[0] for c in candidates_by_source)
+                        ]
+                        if len(narrowed) == 1:
+                            candidates_by_source.append(narrowed[0])
+                        elif not candidates_by_source:
+                            target_err = "AMBIGUOUS_TARGET_REFERENCE"
+                        else:
+                            target_err = "CONFLICTING_TARGET_REFERENCE"
+                    else:
+                        candidates_by_source.append(ordered_matches[0])
+
+            if target_err is None:
+                distinct_ids = {c[0] for c in candidates_by_source}
+                if len(distinct_ids) != 1:
+                    target_err = "CONFLICTING_TARGET_REFERENCE"
+                else:
+                    resolved_target_id = next(iter(distinct_ids))
+                    if resolved_target_id == new_event_id:
+                        target_err = "TARGET_CYCLE_DETECTED"
+                    elif action == "REVISE":
+                        # Walk ancestor chain to guarantee no cycle
+                        seen_chain = {new_event_id}
+                        cur: str | None = resolved_target_id
+                        while cur is not None:
+                            if cur in seen_chain:
+                                target_err = "TARGET_CYCLE_DETECTED"
+                                break
+                            seen_chain.add(cur)
+                            if cur in batch_parent_by_id:
+                                cur = batch_parent_by_id[cur]
+                            elif cur in db_events_by_id:
+                                cur = db_events_by_id[cur].target_decision_event_id
+                            else:
+                                cur = None
+
+            if target_err is None and target_link_quote is not None:
+                link_ev: Evidence | None = ev
+                if target_link_loc is not None and target_link_loc != locator:
+                    link_ev = db.scalar(
+                        select(Evidence)
+                        .join(
+                            Source,
+                            (Source.project_id == Evidence.project_id)
+                            & (Source.id == Evidence.source_id),
+                        )
+                        .where(
+                            Evidence.project_id == project_id,
+                            Evidence.locator == target_link_loc,
+                            Evidence.seq <= ev.seq,
+                            Source.kind.in_(CONVERSATION_LOG_KINDS),
+                        )
+                    )
+                    if link_ev is None:
+                        target_err = "TARGET_LINK_LOCATOR_NOT_FOUND"
+                if target_err is None and link_ev is not None:
+                    lq_res = check_quote_in_excerpt(
+                        evidence_id=link_ev.id,
+                        quote=target_link_quote,
+                        stored_excerpt=link_ev.safe_excerpt or "",
+                        min_chars=settings.quote_min_chars,
+                        max_chars=settings.quote_max_chars,
+                    )
+                    if not lq_res["matched"]:
+                        target_err = lq_res["reason"] or "TARGET_LINK_QUOTE_MISMATCH"
+
+            if target_err is not None:
+                rejected_items.append({"index": idx, "locator": locator, "reason": target_err})
+                continue
+            target_link_status = "EXPLICIT"
+
+        if action in {"DECIDE", "REVISE"}:
+            entry_info = (new_event_id, idx, ev.seq, action, locator, resolved_target_id)
+            if client_ref is not None:
+                batch_decisions_by_ref[client_ref] = entry_info
+            batch_decisions_by_locator.setdefault(locator, []).append(entry_info)
+            batch_parent_by_id[new_event_id] = resolved_target_id
+        else:
+            batch_nondecisions_by_locator.setdefault(locator, []).append(idx)
+
+        masked_link_quote = (
+            mask_sensitive_text(target_link_quote)[: settings.quote_max_chars]
+            if target_link_quote is not None
+            else None
+        )
         # S1: Ignore any verification_status submitted by the builder; server computes it later.
-        event_id = uuid.uuid4().hex[:16]
+        valid_entries.append(
+            (
+                new_event_id,
+                ev,
+                actor,
+                action,
+                mask_sensitive_text(raw_summary),
+                mask_sensitive_text(quote)[: settings.quote_max_chars],
+                resolved_target_id,
+                masked_link_quote,
+                target_link_status,
+            )
+        )
+
+    if rejected_items:
+        res = db.execute(
+            update(ExtractionWindow)
+            .where(
+                ExtractionWindow.project_id == project_id,
+                ExtractionWindow.id == win_row.id,
+                ExtractionWindow.status == "ISSUED",
+                ExtractionWindow.attempts < settings.builder_window_max_attempts,
+            )
+            .values(
+                attempts=ExtractionWindow.attempts + 1,
+                rejected_count=ExtractionWindow.rejected_count + len(rejected_items),
+                status=case(
+                    (
+                        ExtractionWindow.attempts + 1 >= settings.builder_window_max_attempts,
+                        "EXHAUSTED",
+                    ),
+                    else_="ISSUED",
+                ),
+            )
+        )
+        if res.rowcount != 1:
+            db.rollback()
+            db.refresh(win_row)
+            if win_row.status in {"SUBMITTED", "SUBMITTED_EMPTY"}:
+                return _handle_completed_window_resubmit(
+                    db, settings, project_id=project_id, win_row=win_row, events=events
+                )
+            return {
+                "error": "MAX_WINDOW_ATTEMPTS_EXCEEDED",
+                "message": (
+                    f"창별 최대 제출 시도 수({settings.builder_window_max_attempts}회)를 "
+                    "초과했습니다."
+                ),
+            }
+        db.commit()
+        db.refresh(win_row)
+        if win_row.status == "EXHAUSTED":
+            WINDOW_DELIVERY.forget(win_row.id)
+        return cap_tool_response(
+            {
+                "project_id": project_id,
+                "window_id": win_row.id,
+                "status": win_row.status,
+                "attempts": win_row.attempts,
+                "max_attempts": settings.builder_window_max_attempts,
+                "accepted_count": 0,
+                "rejected_count": len(rejected_items),
+                "rejected_items": rejected_items,
+                "accepted_event_ids": [],
+                "retryable": win_row.status == "ISSUED",
+            },
+            max_chars=settings.mcp_max_response_chars,
+        )
+
+    new_status = "SUBMITTED" if valid_entries else "SUBMITTED_EMPTY"
+    now = datetime.now(UTC)
+    res = db.execute(
+        update(ExtractionWindow)
+        .where(
+            ExtractionWindow.project_id == project_id,
+            ExtractionWindow.id == win_row.id,
+            ExtractionWindow.status == "ISSUED",
+            ExtractionWindow.attempts < settings.builder_window_max_attempts,
+        )
+        .values(
+            status=new_status,
+            attempts=ExtractionWindow.attempts + 1,
+            submitted_at=now,
+            submission_fingerprint=_submission_fingerprint(events),
+        )
+    )
+    if res.rowcount != 1:
+        db.rollback()
+        db.refresh(win_row)
+        if win_row.status in {"SUBMITTED", "SUBMITTED_EMPTY"}:
+            return _handle_completed_window_resubmit(
+                db, settings, project_id=project_id, win_row=win_row, events=events
+            )
+        return {
+            "error": "MAX_WINDOW_ATTEMPTS_EXCEEDED",
+            "message": (
+                f"창별 최대 제출 시도 수({settings.builder_window_max_attempts}회)를 초과했습니다."
+            ),
+        }
+
+    db.refresh(win_row)
+    accepted_ids: list[str] = []
+    for (
+        event_id,
+        ev,
+        actor,
+        action,
+        masked_summary,
+        masked_quote,
+        resolved_target_id,
+        masked_link_quote,
+        target_link_status,
+    ) in valid_entries:
         db.add(
             DevelopmentEvent(
                 id=event_id,
                 project_id=project_id,
                 actor=actor,
                 action=action,
-                summary=mask_sensitive_text(raw_summary),
+                summary=masked_summary,
                 source_origin="builder_agent",
                 window_id=win_row.id,
-                quote_text=mask_sensitive_text(quote)[: settings.quote_max_chars],
+                quote_text=masked_quote,
                 attempt_count=win_row.attempts,
+                target_decision_event_id=resolved_target_id,
+                batch_index=len(accepted_ids),
+                target_link_quote=masked_link_quote,
+                target_link_status=target_link_status,
             )
         )
         db.flush()
@@ -619,19 +1269,8 @@ def submit_extracted_events_service(
         )
         accepted_ids.append(event_id)
 
-    win_row.rejected_count += len(rejected_items)
-    if accepted_ids:
-        win_row.status = "SUBMITTED"
-        win_row.submitted_at = datetime.now(UTC)
-    elif not events and not rejected_items:
-        win_row.status = "SUBMITTED_EMPTY"
-        win_row.submitted_at = datetime.now(UTC)
-    elif win_row.attempts >= settings.builder_window_max_attempts:
-        win_row.status = "EXHAUSTED"
-
     db.commit()
-    if win_row.status in {"SUBMITTED", "SUBMITTED_EMPTY", "EXHAUSTED"}:
-        WINDOW_DELIVERY.forget(win_row.id)
+    WINDOW_DELIVERY.forget(win_row.id)
     return cap_tool_response(
         {
             "project_id": project_id,
@@ -640,8 +1279,8 @@ def submit_extracted_events_service(
             "attempts": win_row.attempts,
             "max_attempts": settings.builder_window_max_attempts,
             "accepted_count": len(accepted_ids),
-            "rejected_count": len(rejected_items),
-            "rejected_items": rejected_items,
+            "rejected_count": 0,
+            "rejected_items": [],
             "accepted_event_ids": accepted_ids,
         },
         max_chars=settings.mcp_max_response_chars,
@@ -744,14 +1383,41 @@ def finalize_builder_extraction_service(
         .order_by(AgentRun.created_at.desc(), AgentRun.id.desc())
         .limit(1)
     )
+    # PR1 (1.3): Finalize repo attachment and baseline_commit BEFORE checking reuse or
+    # creating the AgentRun snapshot; never commit inside the helper mid-finalize.
+    repo_root, allowed_scope = resolve_crosscheck_repo_context(db, settings, proj, commit=False)
+    repo_link_status = resolve_private_repo_link_status(db, proj, repo_root=repo_root)
+    current_snapshot = _build_finalize_snapshot(
+        submitted_windows=list(submitted_windows),
+        empty_submitted_windows=list(empty_submitted_windows),
+        repo_ready=repo_root is not None,
+        baseline_commit=proj.baseline_commit,
+        allowed_scope=allowed_scope,
+        goal=clean_goal,
+        commit_range=settings.crosscheck_commit_range,
+    )
+
     new_submitted = [w for w in submitted_windows if _pending(w)]
     new_empty = [w for w in empty_submitted_windows if _pending(w)]
     if not new_submitted and not new_empty:
-        if previous_run is not None:
+        if previous_run is not None and _snapshot_matches(previous_run, current_snapshot):
             return _reused_finalize_response(
-                db, settings, project_id=project_id, run=previous_run
+                db,
+                settings,
+                project_id=project_id,
+                run=previous_run,
+                baseline_commit=proj.baseline_commit,
+                repo_link_status=repo_link_status,
+                repo_ready=repo_root is not None,
             )
-        # No earlier builder run recorded: treat every submitted window as this run's input.
+    if previous_run is not None and (
+        not (new_submitted or new_empty)
+        or not _snapshot_matches(previous_run, current_snapshot, compare_windows=False)
+    ):
+        # Context changes affect earlier windows even when new windows are also present.
+        _replace_unreviewed_summary_claims(db, project_id=project_id)
+        new_submitted, new_empty = list(submitted_windows), list(empty_submitted_windows)
+    elif previous_run is None:
         new_submitted, new_empty = list(submitted_windows), list(empty_submitted_windows)
     submitted_windows, empty_submitted_windows = new_submitted, new_empty
 
@@ -800,89 +1466,27 @@ def finalize_builder_extraction_service(
 
     decision_ids = rederive_project_decisions(db, project_id=project_id, goal=clean_goal)
 
-    # TC-26 run-unit rule: the summary claim covers only the events of this run's new windows.
+    # TC-26 run-unit rule: the event count is scoped to the windows processed by this run.
     builder_events = db.scalars(
         select(DevelopmentEvent).where(
             DevelopmentEvent.project_id == project_id,
             DevelopmentEvent.window_id.in_(submitted_win_ids),
         )
     ).all()
-    link_facts = collect_event_link_facts(
-        db, project_id=project_id, event_ids=[e.id for e in builder_events]
-    )
-    locators_by_event = link_facts.locators_by_event
-
-    # TC-51 (2): code evidence counts only when linked to the summarized events, not when any
-    # git_code Source exists in the project (e.g. created by an earlier TC-33 cross-check).
-    has_code_source = link_facts.has_code_evidence
-
-    extracted_for_sem: list[ExtractedEvent] = []
-    all_locators: list[str] = []
-    for bev in builder_events:
-        locs = locators_by_event.get(bev.id, [])
-        all_locators.extend(locs)
-        extracted_for_sem.append(
-            ExtractedEvent(
-                actor=bev.actor,  # type: ignore[arg-type]
-                action=bev.action,  # type: ignore[arg-type]
-                summary=bev.summary,
-                evidence_locators=locs or ["unlinked"],
-            )
-        )
-
-    # TC-34 (5) / TC-49: IMPLEMENT/VERIFY lift the UNDETERMINED cap only with a matching tool
-    # kind on the cited message or code evidence linked to these events (TC-51 (2));
-    # CORROBORATED needs linked source groups.
-    has_code_or_tool = compute_has_code_or_tool_evidence(
-        builder_events,
-        link_facts=link_facts,
-        has_code_source=has_code_source,
-    )
-    verification = verify_claim_semantics(
-        events=extracted_for_sem,
-        has_code_or_test_evidence=has_code_or_tool,
-        source_groups=link_facts.source_groups,
-    )
-
     claim_id = uuid.uuid4().hex[:16]
     db.add(
         Claim(
             id=claim_id,
             project_id=project_id,
             statement=clean_goal,
-            verification_status=verification.verification_status,
-            uncertainty_reason=verification.uncertainty_reason,
+            verification_status="UNDETERMINED",
+            uncertainty_reason=SUMMARY_UNCERTAINTY_REASON,
             created_run_id=run_id,
             claim_kind="summary",
         )
     )
+    # Claims query the decision links written above with session autoflush disabled.
     db.flush()
-    linked_claim_ev = resolve_verified_claim_evidence(
-        db,
-        project_id=project_id,
-        baseline_commit=proj.baseline_commit,
-        verification_status=verification.verification_status,
-        evidence_locators=all_locators,
-    )
-    for ev_id in linked_claim_ev:
-        db.add(
-            ClaimEvidence(
-                project_id=project_id,
-                claim_id=claim_id,
-                evidence_id=ev_id,
-                relation_status="supports",
-            )
-        )
-    summary_claim = db.get(Claim, claim_id)
-    if summary_claim is not None:
-        reconcile_status_with_linked_groups(
-            summary_claim,
-            linked_groups=claim_source_groups(
-                db, project_id=project_id, evidence_ids=linked_claim_ev
-            ),
-        )
-
-    repo_root, allowed_scope = resolve_crosscheck_repo_context(db, settings, proj)
     decision_claim_ids = generate_decision_claims(
         db,
         project_id=project_id,
@@ -899,6 +1503,9 @@ def finalize_builder_extraction_service(
         db, project_id=project_id
     )
     ev_counts = count_project_evidence_analysis(db, project_id)
+    crosscheck_status, crosscheck_notice = _git_crosscheck_fields(
+        repo_ready=repo_root is not None, repo_link_status=repo_link_status
+    )
     run_row = db.get(AgentRun, run_id)
     if run_row is not None:
         run_row.counters = {
@@ -907,8 +1514,9 @@ def finalize_builder_extraction_service(
             "event_count": len(builder_events),
             "decision_count": len(decision_ids),
             "decision_claim_count": len(decision_claim_ids),
+            "repo_link_status": repo_link_status,
+            "snapshot": current_snapshot,
         }
-    db.commit()
     job_id = (
         _ensure_finalize_job(
             db,
@@ -924,6 +1532,7 @@ def finalize_builder_extraction_service(
         if run_row is not None
         else None
     )
+    db.commit()
 
     return cap_tool_response(
         {
@@ -933,6 +1542,10 @@ def finalize_builder_extraction_service(
             "mode": "finalize_builder_extraction",
             "project_id": project_id,
             "run_id": run_id,
+            "baseline_commit": proj.baseline_commit,
+            "repo_link_status": repo_link_status,
+            "git_crosscheck_status": crosscheck_status,
+            **({"git_crosscheck_notice": crosscheck_notice} if crosscheck_notice else {}),
             "status": "COMPLETED",
             "status_label": "완료",
             "submitted_windows": len(submitted_windows),
@@ -948,16 +1561,8 @@ def finalize_builder_extraction_service(
             "decision_count": len(decision_ids),
             "decision_claim_count": len(decision_claim_ids),
             "claim_id": claim_id,
-            "verification_status": (
-                summary_claim.verification_status
-                if summary_claim is not None
-                else verification.verification_status
-            ),
-            "uncertainty_reason": (
-                summary_claim.uncertainty_reason
-                if summary_claim is not None
-                else verification.uncertainty_reason
-            ),
+            "verification_status": "UNDETERMINED",
+            "uncertainty_reason": SUMMARY_UNCERTAINTY_REASON,
         },
         max_chars=settings.mcp_max_response_chars,
     )

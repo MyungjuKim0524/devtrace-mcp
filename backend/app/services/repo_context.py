@@ -34,7 +34,11 @@ def resolve_registered_repo_root(proj: Project, settings: Settings) -> Path | No
 
 
 def resolve_crosscheck_repo_context(
-    db: Session, settings: Settings, proj: Project
+    db: Session,
+    settings: Settings,
+    proj: Project,
+    *,
+    commit: bool = True,
 ) -> tuple[Path | None, list[str]]:
     """(repo_root, allowed_scope) for TC-33 cross-check, or (None, []) to keep log-only judgment.
 
@@ -45,7 +49,7 @@ def resolve_crosscheck_repo_context(
         not proj.baseline_commit or proj.baseline_commit == _NULL_COMMIT
     ):
         # A repo link that was still cloning at creation time is attached on first use.
-        attach_completed_repo_link(db, settings, proj)
+        attach_completed_repo_link(db, settings, proj, commit=commit)
     if not proj.baseline_commit or proj.baseline_commit == _NULL_COMMIT:
         return None, []
     if proj.source_type == "private_log":

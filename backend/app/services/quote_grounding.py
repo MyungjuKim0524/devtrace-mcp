@@ -106,3 +106,17 @@ def verify_support_quotes(
         results.append(res)
 
     return all_matched, results, None if all_matched else "QUOTE_GROUNDING_FAILED"
+
+
+def matched_quote_evidence_ids(quote_results: list[dict[str, Any]]) -> list[str]:
+    """Return deduplicated evidence IDs whose quotes matched, preserving order."""
+    seen: set[str] = set()
+    matched: list[str] = []
+    for item in quote_results:
+        if not isinstance(item, dict) or not item.get("matched"):
+            continue
+        ev_id = str(item.get("evidence_id") or "").strip()
+        if ev_id and ev_id not in seen:
+            seen.add(ev_id)
+            matched.append(ev_id)
+    return matched
