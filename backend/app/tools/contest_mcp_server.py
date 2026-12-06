@@ -10,11 +10,12 @@ import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Annotated, Any
 
 import anyio.to_thread
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import WithJsonSchema
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
@@ -58,6 +59,55 @@ from app.services.contest_repo_b import (
 from app.tools.contest_mcp_common import response_text_length
 
 _logger = logging.getLogger(__name__)
+
+# Builder Playground (2026-12-07, step 2 run 1): an array of untyped objects reached the server
+# as empty objects ({} x 12, arg_chars=273) — the builder drops properties its input schema
+# does not declare. These schemas only describe the fields; values are still plain dicts and
+# the services keep doing all validation (their rejection reasons are unchanged). Inline (no
+# $ref) because the builder's handling of $defs is unverified.
+_STR = {"type": "string"}
+_EXTRACTED_EVENT_ITEM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "locator": {**_STR, "description": "get_log_window 항목의 locator 그대로"},
+        "actor": {**_STR, "enum": ["HUMAN_INTERFACE", "AI", "UNKNOWN"],
+                  "description": "speaker_role과 일치(user→HUMAN_INTERFACE, assistant·tool→AI)"},
+        "action": {**_STR, "enum": ["REQUEST", "CONSTRAIN", "PROPOSE", "COMPARE", "CHALLENGE",
+                                    "DECIDE", "APPROVE", "REJECT", "IMPLEMENT", "VERIFY",
+                                    "REVISE"]},
+        "summary": {**_STR, "description": "한국어 요약(300자 이하)"},
+        "quote": {**_STR, "description": "그 메시지 masked_text를 그대로 옮긴 8~400자"},
+        "client_ref": {**_STR, "description": "DECIDE·REVISE 사건의 배치 내 참조 이름"},
+        "target_decision_ref": {**_STR, "description": "같은 배치 결정의 client_ref"},
+        "target_decision_event_id": {**_STR,
+                                     "description": "이전 창 결정 사건 ID(accepted_event_ids)"},
+        "target_decision_locator": {**_STR, "description": "대상 결정 메시지 locator"},
+        "target_link_quote": {**_STR, "description": "선택: 대상 연결 근거 인용"},
+        "target_link_locator": {**_STR, "description": "선택: 연결 인용이 있는 메시지 locator"},
+    },
+    "required": ["locator", "actor", "action", "summary", "quote"],
+    "additionalProperties": True,
+}
+_SUPPORT_QUOTE_ITEM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "evidence_id": {**_STR, "description": "인용한 근거 ID"},
+        "quote": {**_STR, "description": "그 근거의 저장된 마스킹 원문 일부(8~400자)"},
+    },
+    "required": ["evidence_id", "quote"],
+    "additionalProperties": False,
+}
+ExtractedEvents = Annotated[
+    list[dict[str, Any]],
+    WithJsonSchema({"type": "array", "items": _EXTRACTED_EVENT_ITEM_SCHEMA}),
+]
+SupportQuotes = Annotated[
+    list[dict[str, str]] | None,
+    WithJsonSchema({
+        "anyOf": [{"type": "array", "items": _SUPPORT_QUOTE_ITEM_SCHEMA}, {"type": "null"}],
+        "default": None,
+    }),
+]
 
 _INTERNAL_ERROR_MESSAGE = "요청을 처리하지 못했습니다. 잠시 후 다시 시도하세요."
 
@@ -139,15 +189,21 @@ def log_tool_call(
     is identified by a short one-way hash so one builder run can be grouped in the log.
     """
     error = result.get("error") if isinstance(result, dict) else None
+    rejected_items = result.get("rejected_items") if isinstance(result, dict) else None
+    rejected = len(rejected_items) if isinstance(rejected_items, list) else 0
+    if not error and rejected:
+        # A refused batch carries no `error` key; without this it was logged as `ok`.
+        error = "rejected"
     project_id = kwargs.get("project_id")
     project = (
         hashlib.sha256(str(project_id).encode("utf-8")).hexdigest()[:8] if project_id else "-"
     )
     _tool_call_logger.info(
-        "tool_call name=%s outcome=%s project=%s wait_ms=%d run_ms=%d arg_chars=%d "
-        "resp_chars=%d",
+        "tool_call name=%s outcome=%s rejected=%d project=%s wait_ms=%d run_ms=%d "
+        "arg_chars=%d resp_chars=%d",
         name,
         str(error) if error else "ok",
+        rejected,
         project,
         round(timing.get("wait", 0.0) * 1000),
         round(timing.get("run", 0.0) * 1000),
@@ -286,7 +342,7 @@ def create_contest_mcp_server(
         claimed_status: str,
         project_token: str | None = None,
         claim_id: str | None = None,
-        support_quotes: list[dict[str, str]] | None = None,
+        support_quotes: SupportQuotes = None,
     ) -> dict[str, Any]:
         """주장에 인용된 근거 ID 존재·동일 프로젝트·기준 커밋·상태 정합성·원문 인용을 검증합니다.
 
@@ -753,7 +809,7 @@ def create_contest_mcp_server(
     def submit_extracted_events(
         project_id: str,
         window_id: str,
-        events: list[dict[str, Any]],
+        events: ExtractedEvents,
         project_token: str | None = None,
     ) -> dict[str, Any]:
         """발급된 로그 창(window_id)에 대해 빌더가 추출한 사건을 검증·추가 저장합니다.
