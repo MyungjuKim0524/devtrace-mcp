@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
+import signal
 import subprocess
+import time
 from pathlib import Path
 
+from app.core.fs import remove_tree
 from app.security.masking import mask_sensitive_text
 
 # Read-only subcommands only. "rev-list" is needed by path B registration for the commit-count
@@ -17,6 +19,9 @@ _ALLOWED_SUBCOMMANDS = frozenset(
     {"rev-parse", "rev-list", "cat-file", "ls-tree", "show", "log", "diff"}
 )
 _NONEXISTENT_HOOKS_PATH = "__devtrace_disabled_hooks__"
+_CLONE_POLL_SECONDS = 0.5
+_CLEANUP_RETRIES = 10
+_CLEANUP_RETRY_SECONDS = 0.3
 _PUBLIC_GITHUB_URL_RE = re.compile(
     r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?$"
 )
@@ -65,6 +70,8 @@ def build_git_env() -> dict[str, str]:
     """
     env = {k: v for k, v in os.environ.items() if not _is_secret_env_name(k)}
     env["GIT_CONFIG_NOSYSTEM"] = "1"
+    # Ignore the server user's ~/.gitconfig too (credential helpers, url.insteadOf, aliases).
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_PAGER"] = "cat"
@@ -126,8 +133,10 @@ def clone_public_github_repo(
     resolved_target = target_dir.resolve()
     resolved_target.parent.mkdir(parents=True, exist_ok=True)
     if resolved_target.exists():
-        shutil.rmtree(resolved_target)
+        remove_tree(resolved_target)
 
+    # --no-checkout: every read goes through `git show <baseline>:<path>` / ls-tree, so the
+    # untrusted tree is never written to disk (no symlinks, odd file names or checkout bombs).
     cmd = [
         "git",
         "-c",
@@ -137,6 +146,7 @@ def clone_public_github_repo(
         "-c",
         "http.followRedirects=false",
         "clone",
+        "--no-checkout",
         "--no-recurse-submodules",
         "--",
         safe_url,
@@ -144,35 +154,95 @@ def clone_public_github_repo(
     ]
     env = build_git_env()
     env["GIT_LFS_SKIP_SMUDGE"] = "1"
+    max_bytes = max_size_mb * 1024 * 1024
 
     try:
-        proc = subprocess.run(
+        # Enforce the size cap while downloading, not only afterwards: a large repository
+        # must not be able to fill the server disk before the post-clone check runs.
+        proc = subprocess.Popen(  # noqa: S603 - fixed argv, shell=False
             cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             env=env,
             shell=False,
-            timeout=timeout_seconds,
-            check=False,
+            # Own process group so the helpers git spawns (remote-https, index-pack) can be
+            # killed together; killing only `git` leaves them writing into the target dir.
+            start_new_session=(os.name != "nt"),
         )
+        deadline = time.monotonic() + timeout_seconds
+        over_limit = False
+        timed_out = False
+        while True:
+            try:
+                proc.wait(timeout=_CLONE_POLL_SECONDS)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if _dir_size_bytes(resolved_target) > max_bytes:
+                over_limit = True
+            elif time.monotonic() >= deadline:
+                timed_out = True
+            if over_limit or timed_out:
+                _kill_process_tree(proc)
+                break
+        if timed_out:
+            raise subprocess.TimeoutExpired(cmd, timeout_seconds)
+        if over_limit:
+            raise GitRunnerError(f"Cloned repository exceeds {max_size_mb}MB limit.")
         if proc.returncode != 0:
             raise GitRunnerError("Git clone failed for public repository.")
-
-        # lstat/no-follow: a checked-out symlink must not count (or probe) files outside.
-        total_bytes = sum(
-            p.lstat().st_size
-            for p in resolved_target.rglob("*")
-            if not p.is_symlink() and p.is_file()
-        )
-        if total_bytes > max_size_mb * 1024 * 1024:
+        if _dir_size_bytes(resolved_target) > max_bytes:
             raise GitRunnerError(f"Cloned repository exceeds {max_size_mb}MB limit.")
     except (subprocess.TimeoutExpired, GitRunnerError) as exc:
-        if resolved_target.exists():
-            shutil.rmtree(resolved_target, ignore_errors=True)
+        _remove_partial_clone(resolved_target)
         if isinstance(exc, subprocess.TimeoutExpired):
             raise GitRunnerError("Git clone timed out.") from exc
         raise
 
     return resolved_target
+
+
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Kill git and the helper processes it spawned, then reap it."""
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int):
+        if os.name == "nt":
+            subprocess.run(  # noqa: S603, S607 - fixed argv, system tool
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        else:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+    proc.kill()
+    proc.wait()
+
+
+def _remove_partial_clone(target: Path) -> None:
+    """Remove a rejected clone; retry briefly while killed helpers release file handles."""
+    for _ in range(_CLEANUP_RETRIES):
+        if not target.exists():
+            return
+        remove_tree(target, ignore_errors=True)
+        if not target.exists():
+            return
+        time.sleep(_CLEANUP_RETRY_SECONDS)
+
+
+def _dir_size_bytes(root: Path) -> int:
+    """Total size of regular files under root (lstat, symlinks not followed or counted)."""
+    total = 0
+    try:
+        for p in root.rglob("*"):
+            try:
+                if not p.is_symlink() and p.is_file():
+                    total += p.lstat().st_size
+            except OSError:
+                continue
+    except OSError:
+        return total
+    return total

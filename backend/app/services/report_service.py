@@ -16,6 +16,7 @@ from app.db.models import (
     Review,
     Source,
 )
+from app.services.event_ordering import order_events_by_log_seq
 
 
 class ReportClaimItem(BaseModel):
@@ -54,9 +55,13 @@ def build_project_report(session: Session, project_id: str) -> ProjectReport | N
     if project is None:
         return None
 
-    ev_rows = session.scalars(
-        select(DevelopmentEvent).where(DevelopmentEvent.project_id == project_id)
-    ).all()
+    ev_rows = order_events_by_log_seq(
+        session,
+        project_id=project_id,
+        events=session.scalars(
+            select(DevelopmentEvent).where(DevelopmentEvent.project_id == project_id)
+        ).all(),
+    )
     dec_rows = session.scalars(
         select(DecisionRecord).where(DecisionRecord.project_id == project_id)
     ).all()
@@ -80,7 +85,7 @@ def build_project_report(session: Session, project_id: str) -> ProjectReport | N
     for clm in claim_rows:
         item = ReportClaimItem(
             claim_id=clm.id,
-            claim_kind="decision" if clm.decision_id else "summary",
+            claim_kind=clm.claim_kind or "summary",
             decision_id=clm.decision_id,
             statement=clm.statement,
             verification_status=clm.verification_status,

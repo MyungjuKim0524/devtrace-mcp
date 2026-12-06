@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -17,6 +18,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -46,6 +48,24 @@ class Project(Base):
         DateTime(timezone=True), nullable=True
     )
     consent_scope: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    consent_to_store_masked_excerpts: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    consent_to_store_masked_excerpts_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    consent_to_builder_processing: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    consent_to_builder_processing_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    consent_to_third_party_llm: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    consent_to_third_party_llm_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     visibility: Mapped[str] = mapped_column(
         String(16), nullable=False, default="private", server_default="private"
     )
@@ -226,6 +246,11 @@ class Claim(Base):
     decision_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("decision_records.id", ondelete="SET NULL"), nullable=True
     )
+    # TC-51 (ADR-024 decision 3): "summary" | "decision". Survives decision_id being detached
+    # when a reviewed decision claim is preserved across re-derivation.
+    claim_kind: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="summary", server_default="summary"
+    )
     created_run_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("agent_runs.id", ondelete="SET NULL"), nullable=True
     )
@@ -361,6 +386,26 @@ class RegistrationJob(Base):
     )
 
 
+class PreviewTokenUse(Base):
+    """Used preview_token ids (P2): survives restarts so a confirm token can never be replayed.
+
+    Holds only the random token id, owning project, and timestamps (no log content or hashes).
+    The primary key makes two concurrent confirms of the same token fail at commit.
+    """
+
+    __tablename__ = "preview_token_uses"
+    __table_args__ = (Index("ix_preview_token_uses_expires_at", "expires_at"),)
+
+    jti: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now
+    )
+
+
 class LlmUsageDaily(Base):
     __tablename__ = "llm_usage_daily"
 
@@ -421,3 +466,129 @@ class ExtractionWindow(Base):
         DateTime(timezone=True), nullable=False, default=_utc_now
     )
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class LearningSession(Base):
+    """P3 Socratic learning session bound to a project and baseline_commit."""
+
+    __tablename__ = "learning_sessions"
+    __table_args__ = (
+        UniqueConstraint("project_id", "id", name="uq_learning_sessions_project_id"),
+        Index("ix_learning_sessions_project_created", "project_id", "created_at"),
+        Index("ix_learning_sessions_retention", "retention_expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    baseline_commit: Mapped[str] = mapped_column(String(64), nullable=False)
+    mode: Mapped[str] = mapped_column(String(32), nullable=False, default="learning")
+    goal: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    current_level: Mapped[str] = mapped_column(String(8), nullable=False, default="L1")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="ACTIVE")
+    states_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    budgets_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    retention_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now
+    )
+
+    questions: Mapped[list[LearningQuestion]] = relationship(
+        back_populates="session", cascade="all, delete-orphan", passive_deletes=True
+    )
+
+
+class LearningQuestion(Base):
+    """P3 deterministic learning question with minimal grounding snapshot."""
+
+    __tablename__ = "learning_questions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id", "session_id"],
+            ["learning_sessions.project_id", "learning_sessions.id"],
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint("project_id", "session_id", "id", name="uq_lq_proj_sess_id"),
+        UniqueConstraint("session_id", "question_key", name="uq_lq_session_question_key"),
+        Index("ix_lq_session_order", "session_id", "order_index"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    project_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    session_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    question_key: Mapped[str] = mapped_column(String(32), nullable=False)
+    order_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    level: Mapped[str] = mapped_column(String(8), nullable=False)
+    scope: Mapped[str] = mapped_column(String(32), nullable=False)
+    prompt_version: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="socratic_eval.v1"
+    )
+    question_text: Mapped[str] = mapped_column(Text, nullable=False)
+    baseline_commit: Mapped[str] = mapped_column(String(64), nullable=False)
+    grounding_snapshot_json: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="UNASSESSED")
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now
+    )
+
+    session: Mapped[LearningSession] = relationship(back_populates="questions")
+    attempts: Mapped[list[LearningAttempt]] = relationship(
+        back_populates="question", cascade="all, delete-orphan", passive_deletes=True
+    )
+
+
+class LearningAttempt(Base):
+    """P3 bounded learning attempt storing only masked excerpt and digest (no raw answer)."""
+
+    __tablename__ = "learning_attempts"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id", "session_id", "question_id"],
+            [
+                "learning_questions.project_id",
+                "learning_questions.session_id",
+                "learning_questions.id",
+            ],
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint(
+            "session_id", "question_id", "attempt_no", name="uq_la_session_question_attempt"
+        ),
+        UniqueConstraint("session_id", "idempotency_key", name="uq_la_session_idempotency"),
+        Index("ix_la_session_question", "session_id", "question_id", "attempt_no"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    project_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    session_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    question_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    attempt_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    action: Mapped[str] = mapped_column(String(32), nullable=False, default="answer")
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    answer_excerpt_masked: Mapped[str] = mapped_column(String(500), nullable=False, default="")
+    answer_digest: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    assessment: Mapped[str] = mapped_column(String(32), nullable=False)
+    confirmed_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    missing_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    next_action: Mapped[str] = mapped_column(String(32), nullable=False)
+    feedback_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    evidence_refs_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+    llm_used: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now
+    )
+
+    question: Mapped[LearningQuestion] = relationship(back_populates="attempts")

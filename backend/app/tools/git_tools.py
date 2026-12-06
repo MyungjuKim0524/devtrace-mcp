@@ -92,6 +92,10 @@ def read_code(
         "baseline_commit": ctx.baseline_commit,
         "safe_excerpt": mask_sensitive_text(excerpt),
         "truncated": e < min(len(lines), end_line),
+        "start_line": s,
+        "end_line": e,
+        "total_lines": len(lines),
+        "is_binary": "\x00" in raw,
     }
 
 

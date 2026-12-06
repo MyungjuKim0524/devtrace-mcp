@@ -10,7 +10,8 @@ from pydantic import BaseModel
 _PEM_RE = re.compile(r"-----BEGIN [A-Z ]+-----[\s\S]*?-----END [A-Z ]+-----")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b")
 _KV_SECRET_RE = re.compile(
-    r"(?i)\b(api_key|secret_key|secret|token|access_token|refresh_token|auth_token"
+    r"(?i)\b(api_key|apikey|api-key|x-api-key|access_key|secret_key|secret|token|access_token"
+    r"|refresh_token|auth_token|session_token|bearer_token"
     r"|client_secret|password|passwd|db_password|private_key|credential|credentials"
     r"|aws_secret_access_key)"
     r"\s*([:=])\s*(['\"]?)(?!\[MASKED:)([^\s'\"]{6,256})\3"
@@ -39,10 +40,19 @@ _SECRET_PATTERNS = [
         r"https://hooks\.slack\.com/services/T[A-Za-z0-9_]{4,32}/B[A-Za-z0-9_]{4,32}/[A-Za-z0-9_]{10,64}"
     ),
     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    # Stripe secret/restricted keys, npm and PyPI publish tokens.
+    re.compile(r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,128}\b"),
+    re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"),
+    re.compile(r"\bpypi-AgE[A-Za-z0-9_-]{40,256}"),
 ]
 # Lengths bounded by RFC 5321 (local <=64, domain <=253) so long unbroken tokens
 # (base64, minified code) are scanned in linear time; unbounded `+` was O(n^2) (T01-23).
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}")
+# Korean resident / foreigner registration number (YYMMDD-Sxxxxxx). The hyphen is required
+# so 13-digit values such as millisecond timestamps are not masked.
+_KR_RRN_RE = re.compile(
+    r"(?<!\d)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\s?-\s?[1-8]\d{6}(?!\d)"
+)
 _KR_PHONE_RE = re.compile(
     r"(?<!\w)(?:01[016789]-\d{3,4}-\d{4}|01[016789]\d{7,8}|0\d{1,2}-\d{3,4}-\d{4})(?!\w)"
 )
@@ -76,6 +86,7 @@ def mask_sensitive_text(text: str) -> str:
         masked,
     )
     masked = _EMAIL_RE.sub("[MASKED:email]", masked)
+    masked = _KR_RRN_RE.sub("[MASKED:rrn]", masked)
     masked = _KR_PHONE_RE.sub("[MASKED:phone]", masked)
     masked = _INTL_PHONE_RE.sub("[MASKED:phone]", masked)
     masked = _WIN_HOME_RE.sub("[MASKED:home_path]", masked)
@@ -141,6 +152,8 @@ def detect_sensitive_types(text: str) -> list[str]:
         found.append("CREDENTIALS_URL")
     if _EMAIL_RE.search(text):
         found.append("EMAIL")
+    if _KR_RRN_RE.search(text):
+        found.append("KR_RRN")
     if _KR_PHONE_RE.search(text) or _INTL_PHONE_RE.search(text):
         found.append("KR_PHONE")
     if (
@@ -151,6 +164,34 @@ def detect_sensitive_types(text: str) -> list[str]:
     ):
         found.append("HOME_PATH")
     return found
+
+
+def count_sensitive_findings(text: str) -> dict[str, int]:
+    """Count sensitive pattern matches per category without returning raw secret values."""
+    counts: dict[str, int] = {}
+
+    def _add(name: str, matches: int) -> None:
+        if matches > 0:
+            counts[name] = counts.get(name, 0) + matches
+
+    _add("PEM_BLOCK", len(_PEM_RE.findall(text)))
+    _add("JWT_TOKEN", len(_JWT_RE.findall(text)))
+    secret_hits = sum(len(p.findall(text)) for p in _SECRET_PATTERNS) + len(
+        _KV_SECRET_RE.findall(text)
+    )
+    _add("SECRET_TOKEN", secret_hits)
+    _add("CREDENTIALS_URL", len(_URL_CRED_RE.findall(text)))
+    _add("EMAIL", len(_EMAIL_RE.findall(text)))
+    _add("KR_RRN", len(_KR_RRN_RE.findall(text)))
+    _add("KR_PHONE", len(_KR_PHONE_RE.findall(text)) + len(_INTL_PHONE_RE.findall(text)))
+    path_hits = (
+        len(_WIN_HOME_RE.findall(text))
+        + len(_POSIX_HOME_RE.findall(text))
+        + len(_WIN_ABS_PATH_RE.findall(text))
+        + len(_UNC_PATH_RE.findall(text))
+    )
+    _add("HOME_PATH", path_hits)
+    return counts
 
 
 def scan_sensitive_findings(text: str, locator: str) -> list[ScanFindingResult]:

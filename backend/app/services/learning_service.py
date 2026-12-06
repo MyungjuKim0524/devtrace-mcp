@@ -1,0 +1,1391 @@
+"""P3 Socratic learning session service: bounded context, rule+LLM evaluation, and trace."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+import uuid
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
+from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.config import REPO_ROOT, Settings
+from app.db.models import (
+    DecisionRecord,
+    DevelopmentEvent,
+    EventEvidence,
+    Evidence,
+    LearningAttempt,
+    LearningQuestion,
+    LearningSession,
+    Project,
+    Source,
+)
+from app.domain.capabilities import has_valid_repository, project_has_verified_log
+from app.domain.consent import can_send_to_third_party_llm, resolve_project_consent
+from app.domain.learning import (
+    LearningAction,
+    LearningState,
+    LLMSocraticEvalCandidate,
+    NextAction,
+    SessionStatus,
+    compute_next_action_and_state,
+    compute_overall_session_state,
+    filter_llm_candidate_by_grounding,
+)
+from app.interfaces.llm import LLMClient, LLMRequest
+from app.interfaces.trace import TraceBudgetSnapshot, TraceEvent, TraceUsage
+from app.security.masking import mask_sensitive_text
+from app.services.event_ordering import order_events_by_log_seq
+from app.services.llm_factory import (
+    DailyQuotaExhaustedError,
+    GeminiResponseError,
+    LLMProjectContext,
+    build_llm_client,
+)
+from app.services.llm_guard import (
+    SensitiveDataBlockedError,
+    apply_redaction_words,
+    estimate_tokens,
+    load_redaction_words,
+)
+from app.tools.git_tools import get_repository_tree
+from app.tools.scope_guard import ToolScopeContext
+from app.trace.jsonl_sink import JsonlTraceSink
+
+_LEARNING_PROMPT_VERSION = "socratic_eval.v1"
+_EXCERPT_MAX_CHARS = 300
+_NO_ANSWER_MARKERS = frozenset(
+    {"모름", "모르겠음", "잘 모름", "잘 모르겠습니다", "idk", "unknown", "pass", "-"}
+)
+_MAX_EVIDENCE_PER_ANSWER = 5
+_MIN_EVIDENCE_TARGET = 2
+_DEFAULT_HISTORY_LIMIT = 20
+_MAX_HISTORY_LIMIT = 50
+
+
+class LearningNotFoundError(LookupError):
+    """Raised when project, session, or question does not exist in scope."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class InsufficientGroundingError(ValueError):
+    """Raised when a project lacks both valid repository files and grounded events/evidence."""
+
+
+class LearningValidationError(ValueError):
+    """Raised on invalid learning session/answer input."""
+
+
+class AnswerTooLargeError(ValueError):
+    """Raised when user answer exceeds configured character limit."""
+
+
+class BaselineMismatchError(RuntimeError):
+    """Raised when project baseline_commit changed after session/question creation."""
+
+
+class IdempotencyConflictError(RuntimeError):
+    """Raised when the same idempotency_key is reused with different question or answer."""
+
+
+class QuestionNotCurrentError(RuntimeError):
+    """Raised when an answer targets a question other than the server-chosen current one."""
+
+
+class SessionClosedError(RuntimeError):
+    """Raised when submitting to a COMPLETED or BUDGET_STOP session."""
+
+
+class LearningLLMFailureError(RuntimeError):
+    """Raised when structured LLM evaluation fails; session remains immutable."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _question_key(project_id: str, level: str, key: str) -> str:
+    raw = f"{project_id}|{level}|{key}".encode()
+    digest = hashlib.sha1(raw, usedforsecurity=False).hexdigest()[:12]
+    return f"lq-{digest}"
+
+
+def _mask_and_redact(text: str, settings: Settings) -> str:
+    words = load_redaction_words(settings.redaction_file)
+    redacted = apply_redaction_words(text, words)
+    return mask_sensitive_text(redacted)
+
+
+def _resolve_local_repo_root(project: Project, settings: Settings) -> Path | None:
+    """Return local repo root ONLY if already on disk (zero clone)."""
+    if project.source_type == "local_path":
+        raw = Path(project.repository_ref)
+        candidate = raw if raw.is_absolute() else (REPO_ROOT / raw).resolve()
+        if candidate.is_dir():
+            return candidate
+    cloned = (settings.repos_dir / project.id).resolve()
+    if cloned.is_dir():
+        return cloned
+    return None
+
+
+def _extract_keywords(text: str, *, limit: int = 4) -> list[str]:
+    """Deterministically extract short non-trivial concept tokens from grounded text."""
+    stopwords = {
+        "the",
+        "and",
+        "for",
+        "with",
+        "that",
+        "this",
+        "from",
+        "into",
+        "using",
+        "프로젝트",
+        "구현",
+        "결정",
+        "사용",
+        "관련",
+        "기반",
+        "처리",
+        "확인",
+        "위해",
+    }
+    tokens: list[str] = []
+    for raw in text.replace("/", " ").replace(":", " ").replace(",", " ").split():
+        cleaned = raw.strip(".,()[]{}\"'`~!?")
+        if len(cleaned) >= 2 and cleaned.lower() not in stopwords and cleaned not in tokens:
+            tokens.append(cleaned)
+        if len(tokens) >= limit:
+            break
+    return tokens
+
+
+def _emit_learning_trace(
+    settings: Settings,
+    *,
+    project_id: str,
+    session_id: str,
+    step: str,
+    result_status: str,
+    safe_args: dict[str, Any],
+    attempt: int = 1,
+    latency_ms: int = 0,
+    llm_calls_used: int = 0,
+    llm_calls_limit: int = 5,
+    tokens_used: int = 0,
+    tokens_limit: int | None = None,
+    evidence_refs: list[str] | None = None,
+    error_code: str | None = None,
+) -> None:
+    sink = JsonlTraceSink(settings.log_dir)
+    event = TraceEvent(
+        trace_id=f"learn-{session_id}",
+        span_id=str(uuid.uuid4())[:12],
+        project_id=project_id,
+        step=step,  # type: ignore[arg-type]
+        tool_name="socratic_learning",
+        prompt_version=_LEARNING_PROMPT_VERSION,
+        safe_args=safe_args,
+        result_status=result_status,  # type: ignore[arg-type]
+        attempt=max(1, attempt),
+        latency_ms=max(0, latency_ms),
+        usage=TraceUsage(input_tokens=tokens_used, output_tokens=0) if tokens_used else None,
+        budget=TraceBudgetSnapshot(
+            tool_calls_used=llm_calls_used,
+            tool_calls_limit=max(1, llm_calls_limit),
+            tokens_used=tokens_used,
+            tokens_limit=tokens_limit,
+        ),
+        evidence_refs=evidence_refs or [],
+        error_code=error_code,
+    )
+    sink.emit(event)
+
+
+def _build_question_candidates(
+    db: Session,
+    settings: Settings,
+    project: Project,
+    *,
+    target_level: str | None,
+) -> list[dict[str, Any]]:
+    """Build deterministic L1-L5 question specs from existing DB/disk state (zero clone/LLM)."""
+    events = db.scalars(
+        select(DevelopmentEvent).where(DevelopmentEvent.project_id == project.id).limit(30)
+    ).all()
+    ordered_events = order_events_by_log_seq(db, project_id=project.id, events=events)[:10]
+
+    event_ids = [ev.id for ev in ordered_events]
+    event_ev_map: dict[str, list[str]] = {}
+    if event_ids:
+        links = db.execute(
+            select(EventEvidence.event_id, Evidence.id)
+            .join(
+                Evidence,
+                (Evidence.project_id == EventEvidence.project_id)
+                & (Evidence.id == EventEvidence.evidence_id),
+            )
+            .where(EventEvidence.project_id == project.id, EventEvidence.event_id.in_(event_ids))
+            .order_by(Evidence.seq.asc(), Evidence.id.asc())
+        ).all()
+        for ev_id, eid in links:
+            lst = event_ev_map.setdefault(ev_id, [])
+            if len(lst) < _MAX_EVIDENCE_PER_ANSWER:
+                lst.append(eid)
+
+    evidences = db.scalars(
+        select(Evidence)
+        .where(Evidence.project_id == project.id)
+        .order_by(Evidence.seq.asc(), Evidence.id.asc())
+        .limit(20)
+    ).all()
+    ev_by_id = {ev.id: ev for ev in evidences}
+    default_eids = [ev.id for ev in evidences[:_MAX_EVIDENCE_PER_ANSWER]]
+
+    decisions = db.scalars(
+        select(DecisionRecord).where(DecisionRecord.project_id == project.id).limit(5)
+    ).all()
+
+    local_files: list[str] = []
+    repo_root = _resolve_local_repo_root(project, settings)
+    if repo_root is not None and has_valid_repository(project):
+        try:
+            ctx = ToolScopeContext(
+                project_id=project.id,
+                repo_root=repo_root,
+                baseline_commit=project.baseline_commit,
+                allowed_scope=project.allowed_scope or ["."],
+            )
+            res = get_repository_tree(ctx, limit=20)
+            if isinstance(res, dict):
+                local_files = [str(p) for p in res.get("files", [])[:20]]
+        except Exception:
+            local_files = []
+
+    candidates: list[dict[str, Any]] = []
+
+    # L1: Service purpose / overview
+    if ordered_events or local_files or evidences:
+        ev_sample = ordered_events[0] if ordered_events else None
+        eids = (event_ev_map.get(ev_sample.id, []) if ev_sample else []) or default_eids[:3]
+        files = [ev_by_id[eid].locator for eid in eids if eid in ev_by_id] or local_files[:3]
+        # Expected points come from readable grounded text (event summary, evidence excerpts,
+        # repo paths), never from evidence locators such as "log:<session>#<uuid>" that a
+        # learner cannot know and that would make EXPLAINABLE unreachable.
+        expected = _extract_keywords(
+            (ev_sample.summary if ev_sample else "")
+            + " "
+            + " ".join((ev_by_id[eid].safe_excerpt or "") for eid in eids[:2] if eid in ev_by_id)
+            + " "
+            + " ".join(local_files[:2]),
+            limit=3,
+        ) or ["서비스"]
+        candidates.append(
+            {
+                "question_key": _question_key(project.id, "L1", "service_overview"),
+                "level": "L1",
+                "scope": "service",
+                "question_text": (
+                    f"[{project.name}] 이 프로젝트가 해결하려는 핵심 문제와 주요 기능은 무엇인가요?"
+                ),
+                "grounding_snapshot": {
+                    "evidence_ids": eids[:_MAX_EVIDENCE_PER_ANSWER],
+                    "event_ids": [ev_sample.id] if ev_sample else [],
+                    "decision_id": None,
+                    "files": [mask_sensitive_text(f) for f in files[:5]],
+                    "expected_points": [mask_sensitive_text(p) for p in expected],
+                    "answer_grounding": "evidence",
+                },
+            }
+        )
+
+    # L2: Architecture / components
+    if local_files or len(evidences) >= 2:
+        files = local_files[:5] or [e.locator for e in evidences[:5]]
+        if local_files:
+            expected = _extract_keywords(" ".join(local_files[:3]), limit=3) or ["아키텍처"]
+            component_hint = f"({', '.join(mask_sensitive_text(f) for f in local_files[:3])})"
+        else:
+            # No repo tree on disk: ground on evidence text, not on locator strings.
+            expected = _extract_keywords(
+                " ".join((e.safe_excerpt or "") for e in evidences[:3]), limit=3
+            ) or ["아키텍처"]
+            component_hint = ""
+        candidates.append(
+            {
+                "question_key": _question_key(project.id, "L2", "architecture_components"),
+                "level": "L2",
+                "scope": "architecture",
+                "question_text": (
+                    f"프로젝트의 주요 컴포넌트{component_hint}는 어떤 역할을 담당하고 "
+                    "어떻게 연결되나요?"
+                ),
+                "grounding_snapshot": {
+                    "evidence_ids": default_eids[:_MAX_EVIDENCE_PER_ANSWER],
+                    "event_ids": [],
+                    "decision_id": None,
+                    "files": [mask_sensitive_text(f) for f in files[:5]],
+                    "expected_points": [mask_sensitive_text(p) for p in expected],
+                    "answer_grounding": "evidence",
+                },
+            }
+        )
+
+    # L3: Workflow / request flow
+    if ordered_events:
+        flow_events = ordered_events[:3]
+        eids: list[str] = []
+        for fev in flow_events:
+            for eid in event_ev_map.get(fev.id, []):
+                if eid not in eids and len(eids) < _MAX_EVIDENCE_PER_ANSWER:
+                    eids.append(eid)
+        if not eids:
+            eids = default_eids[:3]
+        flow_text = " ".join(fev.summary for fev in flow_events)
+        expected = _extract_keywords(flow_text, limit=4) or ["흐름"]
+        candidates.append(
+            {
+                "question_key": _question_key(project.id, "L3", "workflow_sequence"),
+                "level": "L3",
+                "scope": "workflow",
+                "question_text": (
+                    "핵심 요청이나 데이터가 입력부터 저장·응답까지 어떤 단계로 흐르는지 "
+                    "설명해보세요."
+                ),
+                "grounding_snapshot": {
+                    "evidence_ids": eids[:_MAX_EVIDENCE_PER_ANSWER],
+                    "event_ids": [fev.id for fev in flow_events],
+                    "decision_id": None,
+                    "files": [
+                        mask_sensitive_text(ev_by_id[eid].locator)
+                        for eid in eids
+                        if eid in ev_by_id
+                    ][:5],
+                    "expected_points": [mask_sensitive_text(p) for p in expected],
+                    "answer_grounding": "evidence",
+                },
+            }
+        )
+
+    # L4: Implementation
+    impl_events = [ev for ev in ordered_events if ev.action in {"IMPLEMENT", "VERIFY"}]
+    if impl_events or evidences:
+        target_ev = (
+            impl_events[0] if impl_events else (ordered_events[0] if ordered_events else None)
+        )
+        eids = (event_ev_map.get(target_ev.id, []) if target_ev else []) or default_eids[:3]
+        summary_src = target_ev.summary if target_ev else (evidences[0].safe_excerpt or "")
+        expected = _extract_keywords(summary_src, limit=3) or ["검증"]
+        candidates.append(
+            {
+                "question_key": _question_key(
+                    project.id, "L4", target_ev.id if target_ev else "impl_core"
+                ),
+                "level": "L4",
+                "scope": "implementation",
+                "question_text": "핵심 구현과 예외·검증 처리는 코드에서 어떻게 동작하나요?",
+                "grounding_snapshot": {
+                    "evidence_ids": eids[:_MAX_EVIDENCE_PER_ANSWER],
+                    "event_ids": [target_ev.id] if target_ev else [],
+                    "decision_id": None,
+                    "files": [
+                        mask_sensitive_text(ev_by_id[eid].locator)
+                        for eid in eids
+                        if eid in ev_by_id
+                    ][:5],
+                    "expected_points": [mask_sensitive_text(p) for p in expected],
+                    "answer_grounding": "evidence",
+                },
+            }
+        )
+
+    # L5: Decision tradeoff + bounded what_if (max 2 per decision)
+    for dec in decisions[:2]:
+        expected = _extract_keywords(
+            f"{dec.problem} {dec.decision} {' '.join(dec.constraints)}", limit=4
+        ) or ["결정"]
+        candidates.append(
+            {
+                "question_key": _question_key(project.id, "L5", f"tradeoff:{dec.id}"),
+                "level": "L5",
+                "scope": "decision_tradeoff",
+                "question_text": (
+                    f"[{mask_sensitive_text(dec.problem[:100])}] 문제에서 "
+                    f"'{mask_sensitive_text(dec.decision[:80])}' 결정을 선택한 이유와 "
+                    "트레이드오프는 무엇인가요?"
+                ),
+                "grounding_snapshot": {
+                    "evidence_ids": default_eids[:_MAX_EVIDENCE_PER_ANSWER],
+                    "event_ids": [],
+                    "decision_id": dec.id,
+                    "files": [],
+                    "expected_points": [mask_sensitive_text(p) for p in expected],
+                    "answer_grounding": "evidence",
+                },
+            }
+        )
+        # Same rule as get_learning_question (TC-38): a what-if needs a recorded
+        # constraint; an alternative is not a "condition" and made awkward questions.
+        if dec.constraints:
+            cond = dec.constraints[0]
+            candidates.append(
+                {
+                    "question_key": _question_key(project.id, "L5", f"what_if:{dec.id}:0"),
+                    "level": "L5",
+                    "scope": "what_if",
+                    "question_text": (
+                        f"가정 변경: '{mask_sensitive_text(str(cond)[:100])}' 조건이 달라진다면 "
+                        f"현재 '{mask_sensitive_text(dec.decision[:80])}' 설계에서 무엇을 "
+                        "바꿔야 할까요?"
+                    ),
+                    "grounding_snapshot": {
+                        "evidence_ids": default_eids[:2],
+                        "event_ids": [],
+                        "decision_id": dec.id,
+                        "files": [],
+                        "expected_points": _extract_keywords(f"{cond} {dec.decision}", limit=2)
+                        or ["대안"],
+                        "answer_grounding": "none",
+                    },
+                }
+            )
+
+    if target_level:
+        wanted = target_level.strip().upper()
+        filtered = [c for c in candidates if c["level"] == wanted]
+        if filtered:
+            candidates = filtered
+
+    return candidates[: settings.learning_max_questions]
+
+
+def _compute_allowed_next_tools(session_status: str, *, has_repo: bool) -> list[str]:
+    """Return server-owned allowlist of next tools for this learning session state."""
+    if session_status != SessionStatus.ACTIVE.value:
+        return ["get_learning_session", "delete_learning_session", "get_evidence"]
+    tools = [
+        "answer_learning_question",
+        "get_learning_session",
+        "delete_learning_session",
+        "get_evidence",
+    ]
+    if has_repo:
+        tools.append("read_repo_file")
+    return tools
+
+
+def create_learning_session_service(
+    db: Session,
+    settings: Settings,
+    *,
+    project_id: str,
+    mode: str = "learning",
+    goal: str = "",
+    level: str | None = None,
+    retention_hours: int | None = None,
+) -> dict[str, Any]:
+    """Create a Socratic learning session with zero clone and zero re-analysis.
+
+    retention_hours caps how long the session is kept (the contest profile passes the
+    private-project retention so learner answers never outlive the 72h policy).
+    """
+    cleanup_expired_learning_sessions(db)
+    project = db.get(Project, project_id)
+    if project is None:
+        raise LearningNotFoundError("PROJECT_NOT_FOUND", "프로젝트를 찾을 수 없습니다.")
+
+    if mode not in {"learning", "technical_defense"}:
+        raise LearningValidationError("mode는 learning 또는 technical_defense여야 합니다.")
+    if level is not None and level.strip().upper() not in {"L1", "L2", "L3", "L4", "L5"}:
+        raise LearningValidationError("level은 L1~L5 중 하나여야 합니다.")
+
+    question_specs = _build_question_candidates(db, settings, project, target_level=level)
+    if not question_specs:
+        has_repo = has_valid_repository(project)
+        has_log = project_has_verified_log(db, project_id)
+        if not has_repo and not has_log:
+            raise InsufficientGroundingError(
+                "학습 세션을 생성할 저장소 파일 또는 검증된 근거가 없습니다."
+            )
+        raise InsufficientGroundingError("학습 질문 생성에 필요한 최소 근거가 부족합니다.")
+
+    now = datetime.now(UTC)
+    budgets = {
+        "max_questions": len(question_specs),
+        "max_attempts_per_question": settings.learning_max_attempts_per_question,
+        "max_llm_calls": settings.learning_max_llm_calls_per_session,
+        "max_context_chars": settings.learning_context_max_chars,
+        "max_context_tokens": settings.learning_context_max_tokens,
+        "llm_calls_used": 0,
+        "total_attempts": 0,
+    }
+    states: dict[str, Any] = {
+        "overall": LearningState.UNASSESSED.value,
+        "questions": {q["question_key"]: LearningState.UNASSESSED.value for q in question_specs},
+    }
+
+    session = LearningSession(
+        project_id=project.id,
+        baseline_commit=project.baseline_commit,
+        mode=mode,
+        goal=mask_sensitive_text(goal)[:500],
+        current_level=question_specs[0]["level"],
+        status=SessionStatus.ACTIVE.value,
+        states_json=states,
+        budgets_json=budgets,
+        retention_expires_at=now
+        + timedelta(
+            hours=min(
+                settings.learning_session_retention_hours,
+                retention_hours or settings.learning_session_retention_hours,
+            )
+        ),
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(session)
+    db.flush()
+
+    created_questions: list[LearningQuestion] = []
+    for idx, spec in enumerate(question_specs):
+        q = LearningQuestion(
+            project_id=project.id,
+            session_id=session.id,
+            question_key=spec["question_key"],
+            order_index=idx,
+            level=spec["level"],
+            scope=spec["scope"],
+            prompt_version=_LEARNING_PROMPT_VERSION,
+            question_text=spec["question_text"],
+            baseline_commit=project.baseline_commit,
+            grounding_snapshot_json=spec["grounding_snapshot"],
+            status=LearningState.UNASSESSED.value,
+            attempt_count=0,
+            created_at=now,
+        )
+        db.add(q)
+        created_questions.append(q)
+
+    # Question ids come from the column default, applied at flush; without this flush
+    # current_question_id was stored as None and the current-question binding never applied
+    # to the first question.
+    db.flush()
+    first_q = created_questions[0]
+    # Assign a new dict: re-assigning the same (mutated) dict to a JSON column after the
+    # flush is not detected as a change, so these keys were never written.
+    session.states_json = {
+        **states,
+        "current_question_id": first_q.id,
+        "termination_reason": None,
+    }
+    db.commit()
+
+    _emit_learning_trace(
+        settings,
+        project_id=project.id,
+        session_id=session.id,
+        step="goal_init",
+        result_status="success",
+        safe_args={
+            "mode": mode,
+            "question_count": len(created_questions),
+            "baseline_commit": project.baseline_commit[:12],
+        },
+        llm_calls_used=0,
+        llm_calls_limit=budgets["max_llm_calls"],
+        tokens_limit=budgets["max_context_tokens"],
+    )
+
+    has_repo = has_valid_repository(project)
+    return {
+        "session_id": session.id,
+        "project_id": project.id,
+        "baseline_commit": session.baseline_commit,
+        "mode": session.mode,
+        "goal": session.goal,
+        "status": session.status,
+        "current_level": session.current_level,
+        "states": session.states_json,
+        "budgets": session.budgets_json,
+        "termination_reason": None,
+        "allowed_next_tools": _compute_allowed_next_tools(session.status, has_repo=has_repo),
+        "question": _serialize_question(first_q),
+        "questions": [_serialize_question(q) for q in created_questions],
+    }
+
+
+def _is_session_expired(session: LearningSession, now: datetime) -> bool:
+    expires = session.retention_expires_at
+    if expires is None:
+        return False
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)
+    return expires <= now
+
+
+def _get_live_session(db: Session, *, project_id: str, session_id: str) -> LearningSession:
+    """Load a session in project scope; an expired one is deleted and reported as not found.
+
+    The retention sweep only runs at startup / session creation, so access must not serve a
+    session past retention_expires_at in between.
+    """
+    session = db.scalar(
+        select(LearningSession).where(
+            LearningSession.project_id == project_id,
+            LearningSession.id == session_id,
+        )
+    )
+    if session is not None and _is_session_expired(session, datetime.now(UTC)):
+        db.delete(session)
+        db.commit()
+        session = None
+    if session is None:
+        raise LearningNotFoundError("LEARNING_SESSION_NOT_FOUND", "학습 세션을 찾을 수 없습니다.")
+    return session
+
+
+def _serialize_question(q: LearningQuestion) -> dict[str, Any]:
+    snap = q.grounding_snapshot_json or {}
+    return {
+        "question_id": q.id,
+        "question_key": q.question_key,
+        "order_index": q.order_index,
+        "level": q.level,
+        "scope": q.scope,
+        "prompt_version": q.prompt_version,
+        "question": q.question_text,
+        "baseline_commit": q.baseline_commit,
+        "status": q.status,
+        "attempt_count": q.attempt_count,
+        "grounding": {
+            "evidence_ids": snap.get("evidence_ids", []),
+            "event_ids": snap.get("event_ids", []),
+            "decision_id": snap.get("decision_id"),
+            "files": snap.get("files", []),
+            "answer_grounding": snap.get("answer_grounding", "evidence"),
+        },
+    }
+
+
+def _build_bounded_llm_context(
+    *,
+    question_text: str,
+    masked_answer: str,
+    evidences: list[Evidence],
+    max_chars: int,
+    max_tokens: int,
+) -> tuple[str, int, int]:
+    """Build context = question + answer + 2..5 masked evidences, strictly capped."""
+    ev_lines: list[str] = []
+    for ev in evidences[:_MAX_EVIDENCE_PER_ANSWER]:
+        excerpt = mask_sensitive_text(ev.safe_excerpt or "")[:240]
+        ev_lines.append(f"- [{ev.id}] ({mask_sensitive_text(ev.locator)}) {excerpt}")
+    ev_block = "\n".join(ev_lines) if ev_lines else "- (근거 없음)"
+    raw_prompt = (
+        f"[QUESTION]\n{question_text[:400]}\n\n"
+        f"[USER_ANSWER]\n{masked_answer[:800]}\n\n"
+        f"[EVIDENCE_EXCERPTS]\n{ev_block}"
+    )
+    capped = raw_prompt[:max_chars]
+    if estimate_tokens(capped) > max_tokens:
+        capped = capped[: max_tokens * 4]
+        while capped and estimate_tokens(capped) > max_tokens:
+            capped = capped[:-1]
+    return capped, len(capped), estimate_tokens(capped)
+
+
+def _evaluate_rule_coverage(
+    *,
+    masked_answer: str,
+    expected_points: list[str],
+    evidences: list[Evidence],
+    scope: str,
+) -> tuple[LearningState, list[str], list[str], bool, bool]:
+    """Deterministic rule evaluation before optional LLM fallback.
+
+    Returns (state, confirmed, missing, contradiction_detected, is_uncertain).
+    """
+    normalized = masked_answer.strip()
+    lowered = normalized.lower()
+
+    if not normalized or lowered in _NO_ANSWER_MARKERS or len(normalized) < 4:
+        return LearningState.NEEDS_LEARNING, [], list(expected_points), False, False
+
+    if not evidences and scope != "what_if":
+        # Grounded evidence deleted or missing: cannot confirm EXPLAINABLE
+        return LearningState.NEEDS_LEARNING, [], list(expected_points), False, False
+
+    confirmed: list[str] = []
+    missing: list[str] = []
+    for pt in expected_points:
+        if pt.lower() in lowered:
+            confirmed.append(pt)
+        else:
+            missing.append(pt)
+
+    # Negation markers: decisive contradiction only when the answer confirms none of the
+    # grounded points. "Redis는 사용하지 않고 SQLite를 썼다" mentions a grounded point and
+    # negates something else, so it goes to normal coverage (uncertain -> optional LLM).
+    contradiction_markers = ("사용하지 않", "전혀 없", "무관하", "never used", "not used at all")
+    has_negation = any(marker in lowered for marker in contradiction_markers)
+    if has_negation and expected_points and not confirmed:
+        return LearningState.NEEDS_LEARNING, [], list(expected_points), True, False
+    if has_negation and missing:
+        state = LearningState.PARTIAL_UNDERSTANDING
+        return state, confirmed, missing, False, True
+
+    if scope == "what_if":
+        if confirmed and not missing:
+            return LearningState.PARTIAL_UNDERSTANDING, confirmed, [], False, False
+        if len(normalized) >= 15:
+            return LearningState.PARTIAL_UNDERSTANDING, confirmed, missing, False, True
+        return LearningState.NEEDS_LEARNING, confirmed, missing, False, False
+
+    if expected_points and len(confirmed) == len(expected_points):
+        return LearningState.EXPLAINABLE, confirmed, [], False, False
+
+    if not confirmed and len(normalized) < 30:
+        return LearningState.NEEDS_LEARNING, [], missing, False, False
+
+    # Partial coverage or substantive answer with missing exact keywords -> uncertain (LLM eligible)
+    state = LearningState.PARTIAL_UNDERSTANDING if confirmed else LearningState.NEEDS_LEARNING
+    return state, confirmed, missing, False, True
+
+
+def _build_feedback_text(
+    *,
+    next_action: NextAction,
+    confirmed: list[str],
+    missing: list[str],
+    files: list[str],
+    llm_feedback: str | None = None,
+) -> str:
+    if llm_feedback and next_action not in {NextAction.BUDGET_STOP}:
+        return mask_sensitive_text(llm_feedback)[:600]
+    if next_action == NextAction.CONCEPT_HINT:
+        hint_target = missing[0] if missing else "핵심 개념"
+        return f"개념 힌트: '{hint_target}'의 역할과 연결 관계를 중심으로 다시 설명해보세요."
+    if next_action == NextAction.EVIDENCE_HINT:
+        loc = files[0] if files else "관련 근거"
+        gap_hint = ", ".join(missing[:2]) or "세부 흐름"
+        return f"근거 힌트: '{loc}' 구현/기록을 떠올리며 빠진 부분({gap_hint})을 보완해보세요."
+    if next_action == NextAction.EXPLAIN_AND_REVERIFY:
+        covered = ", ".join(confirmed[:3]) if confirmed else "일부 요소"
+        gap = ", ".join(missing[:3]) if missing else "핵심 근거"
+        return (
+            f"핵심 설명: 확인된 부분은 [{covered}]이며, [{gap}]가 프로젝트 근거에 포함되어 "
+            "있습니다. 위 내용을 바탕으로 한 번 더 자신의 언어로 재설명해보세요."
+        )
+    if next_action == NextAction.BUDGET_STOP:
+        return "학습 시도 또는 예산 상한에 도달하여 세션을 종료합니다."
+    if next_action == NextAction.COUNTERFACTUAL:
+        return (
+            "잘 설명했습니다. 이어서 가정 변경(counterfactual) 질문으로 응용력을 확인해보겠습니다."
+        )
+    if next_action == NextAction.NEXT_QUESTION:
+        return "핵심 근거와 일치하게 설명했습니다. 다음 질문으로 넘어갑니다."
+    return "세션의 모든 질문을 완료했습니다."
+
+
+def submit_learning_answer_service(
+    db: Session,
+    settings: Settings,
+    *,
+    project_id: str,
+    session_id: str,
+    question_id: str,
+    answer: str = "",
+    action: str = "answer",
+    idempotency_key: str | None = None,
+    expected_attempt_version: int | None = None,
+    llm_client_override: LLMClient | None = None,
+    reserve_llm_call: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Evaluate a learning answer with bounded evidence/context and server state machine.
+
+    reserve_llm_call: optional shared-quota reservation (contest daily LLM limits). It runs
+    right before the single LLM call; when it returns False the answer is graded by the
+    deterministic rules alone (no error, no LLM call) instead of failing the learner.
+    """
+    started = time.perf_counter()
+
+    # 1. Size, action validation, and immediate masking
+    try:
+        parsed_action = LearningAction(action.strip().lower())
+    except ValueError as exc:
+        raise LearningValidationError(
+            "action은 answer, hint, explain, skip 중 하나여야 합니다."
+        ) from exc
+
+    if len(answer) > settings.learning_answer_max_chars:
+        raise AnswerTooLargeError(
+            f"답변 길이가 상한({settings.learning_answer_max_chars}자)을 초과했습니다."
+        )
+
+    masked_answer = _mask_and_redact(answer, settings)
+    answer_digest = hashlib.sha256(masked_answer.strip().encode("utf-8")).hexdigest()
+    answer_excerpt = masked_answer.strip()[:_EXCERPT_MAX_CHARS]
+    clean_idem = idempotency_key.strip() if idempotency_key and idempotency_key.strip() else None
+
+    # 2. Ownership & baseline validation
+    project = db.get(Project, project_id)
+    if project is None:
+        raise LearningNotFoundError("PROJECT_NOT_FOUND", "프로젝트를 찾을 수 없습니다.")
+
+    session = _get_live_session(db, project_id=project_id, session_id=session_id)
+
+    question = db.scalar(
+        select(LearningQuestion).where(
+            LearningQuestion.project_id == project_id,
+            LearningQuestion.session_id == session_id,
+            LearningQuestion.id == question_id,
+        )
+    )
+    if question is None:
+        raise LearningNotFoundError("LEARNING_QUESTION_NOT_FOUND", "학습 질문을 찾을 수 없습니다.")
+
+    if (
+        session.baseline_commit != project.baseline_commit
+        or question.baseline_commit != project.baseline_commit
+    ):
+        raise BaselineMismatchError(
+            "프로젝트의 기준 커밋이 변경되어 기존 학습 세션을 계속할 수 없습니다."
+        )
+
+    # 3. Idempotency check (0 attempts, 0 LLM calls on replay)
+    has_repo = has_valid_repository(project)
+    if clean_idem is not None:
+        existing = db.scalar(
+            select(LearningAttempt).where(
+                LearningAttempt.session_id == session.id,
+                LearningAttempt.idempotency_key == clean_idem,
+            )
+        )
+        if existing is not None:
+            if (
+                existing.question_id != question.id
+                or existing.answer_digest != answer_digest
+                or existing.action != parsed_action.value
+            ):
+                raise IdempotencyConflictError(
+                    "동일한 idempotency_key로 다른 질문 또는 답변을 제출할 수 없습니다."
+                )
+            return _attempt_replay(existing, session, has_repo=has_repo)
+
+    # 4. Session & question budget check + attempt_version binding
+    if session.status != SessionStatus.ACTIVE.value:
+        raise SessionClosedError("이미 종료된 학습 세션입니다.")
+
+    # Harness binding: only the question the server handed out may be answered. Without this
+    # a host could jump to any question (e.g. a what_if) and steer the session itself.
+    current_qid = (session.states_json or {}).get("current_question_id")
+    if current_qid and question.id != current_qid:
+        raise QuestionNotCurrentError(
+            "현재 학습 질문이 아닙니다. 서버가 안내한 질문(next_question_id)에 답하세요."
+        )
+
+    if expected_attempt_version is not None and expected_attempt_version != question.attempt_count:
+        raise IdempotencyConflictError("질문 시도 버전(attempt_version)이 일치하지 않습니다.")
+
+    budgets = dict(session.budgets_json or {})
+    max_attempts = int(
+        budgets.get("max_attempts_per_question", settings.learning_max_attempts_per_question)
+    )
+    max_llm_calls = int(budgets.get("max_llm_calls", settings.learning_max_llm_calls_per_session))
+    llm_calls_used = int(budgets.get("llm_calls_used", 0))
+    max_ctx_chars = int(budgets.get("max_context_chars", settings.learning_context_max_chars))
+    max_ctx_tokens = int(budgets.get("max_context_tokens", settings.learning_context_max_tokens))
+
+    if question.attempt_count >= max_attempts + 1:
+        raise SessionClosedError("이 질문의 최대 시도 횟수를 초과했습니다.")
+
+    next_attempt_no = question.attempt_count + 1
+
+    # 5. Fetch ONLY 2~5 grounded evidences + last attempt + next unassessed question (O(1) SQL)
+    snapshot = question.grounding_snapshot_json or {}
+    snap_eids = [str(eid) for eid in snapshot.get("evidence_ids", [])][:_MAX_EVIDENCE_PER_ANSWER]
+    fetched_evidences: list[Evidence] = []
+    if snap_eids:
+        fetched_evidences = list(
+            db.scalars(
+                select(Evidence)
+                .where(Evidence.project_id == project_id, Evidence.id.in_(snap_eids))
+                .limit(_MAX_EVIDENCE_PER_ANSWER)
+            ).all()
+        )
+    source_kinds: dict[str, str] = {}
+    if fetched_evidences:
+        src_ids = list({ev.source_id for ev in fetched_evidences})
+        rows = db.execute(
+            select(Source.id, Source.kind).where(
+                Source.project_id == project_id, Source.id.in_(src_ids)
+            )
+        ).all()
+        source_kinds = {sid: kind for sid, kind in rows}
+
+    last_attempt = db.scalar(
+        select(LearningAttempt)
+        .where(
+            LearningAttempt.session_id == session.id,
+            LearningAttempt.question_id == question.id,
+        )
+        .order_by(LearningAttempt.attempt_no.desc())
+        .limit(1)
+    )
+    prev_next_action = last_attempt.next_action if last_attempt is not None else None
+
+    # Next = first never-attempted question. Filtering on status UNASSESSED alone re-served
+    # skipped questions (skip keeps UNASSESSED), so two skips could alternate forever.
+    next_q = db.scalar(
+        select(LearningQuestion)
+        .where(
+            LearningQuestion.session_id == session.id,
+            LearningQuestion.id != question.id,
+            LearningQuestion.attempt_count == 0,
+        )
+        .order_by(LearningQuestion.order_index.asc())
+        .limit(1)
+    )
+
+    # 6. Rule coverage evaluation
+    expected_points = [str(p) for p in snapshot.get("expected_points", [])]
+    contradiction_detected = False
+    llm_used = False
+    llm_feedback: str | None = None
+    ctx_chars = 0
+    ctx_tokens = 0
+
+    if parsed_action in {LearningAction.HINT, LearningAction.EXPLAIN, LearningAction.SKIP}:
+        eval_state = LearningState.NEEDS_LEARNING
+        confirmed: list[str] = []
+        missing = list(expected_points)
+        uncertain = False
+    else:
+        eval_state, confirmed, missing, contradiction_detected, uncertain = _evaluate_rule_coverage(
+            masked_answer=masked_answer,
+            expected_points=expected_points,
+            evidences=fetched_evidences,
+            scope=question.scope,
+        )
+
+    # 7. Optional 1-call structured LLM (only when uncertain and budget & consent allow)
+    consent = resolve_project_consent(project)
+    llm_allowed = llm_client_override is not None or can_send_to_third_party_llm(settings, consent)
+    if (
+        uncertain
+        and llm_allowed
+        and llm_calls_used < max_llm_calls
+        and reserve_llm_call is not None
+        and not reserve_llm_call()
+    ):
+        llm_allowed = False  # shared daily quota exhausted: rule-only grading
+    if uncertain and llm_allowed and llm_calls_used < max_llm_calls:
+        prompt_ctx, ctx_chars, ctx_tokens = _build_bounded_llm_context(
+            question_text=question.question_text,
+            masked_answer=masked_answer,
+            evidences=fetched_evidences,
+            max_chars=max_ctx_chars,
+            max_tokens=max_ctx_tokens,
+        )
+        try:
+            client = build_llm_client(
+                settings,
+                context=LLMProjectContext(
+                    is_real_project_data=True,
+                    external_transfer_consent=(
+                        True if llm_client_override is not None else consent.allows_third_party_llm
+                    ),
+                    redaction_file=settings.redaction_file,
+                    max_excerpt_chars=max_ctx_chars,
+                    max_excerpt_tokens=max_ctx_tokens,
+                ),
+                inner_override=llm_client_override,
+            )
+            resp = client.generate(
+                LLMRequest(
+                    prompt_version=_LEARNING_PROMPT_VERSION,
+                    system_prompt=(
+                        "You are a Socratic project evaluator. Return JSON matching the schema. "
+                        "Cite only provided evidence_ids. Never fabricate facts or scores."
+                    ),
+                    user_prompt=prompt_ctx,
+                    response_schema=LLMSocraticEvalCandidate.model_json_schema(),
+                    max_tokens=min(512, max_ctx_tokens),
+                )
+            )
+            raw_obj = resp.parsed if resp.parsed is not None else json.loads(resp.content)
+            candidate = LLMSocraticEvalCandidate.model_validate(raw_obj)
+            llm_used = True
+            llm_calls_used += 1
+            (
+                eval_state,
+                confirmed,
+                missing,
+                _valid_eids,
+                contradiction_detected,
+            ) = filter_llm_candidate_by_grounding(
+                candidate,
+                fetched_evidence_ids={ev.id for ev in fetched_evidences},
+                scope=question.scope,
+            )
+            llm_feedback = candidate.hint_or_feedback or None
+        except (
+            TimeoutError,
+            GeminiResponseError,
+            DailyQuotaExhaustedError,
+            SensitiveDataBlockedError,
+            ValidationError,
+            json.JSONDecodeError,
+            ValueError,
+            RuntimeError,
+        ) as exc:
+            # Failure keeps session 100% immutable!
+            db.rollback()
+            err_code = (
+                "LLM_QUOTA_EXCEEDED"
+                if isinstance(exc, DailyQuotaExhaustedError)
+                else "LLM_EVALUATION_UNAVAILABLE"
+            )
+            _emit_learning_trace(
+                settings,
+                project_id=project.id,
+                session_id=session.id,
+                step="llm_call",
+                result_status="error",
+                safe_args={"question_key": question.question_key, "attempt_no": next_attempt_no},
+                attempt=next_attempt_no,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                llm_calls_used=llm_calls_used,
+                llm_calls_limit=max_llm_calls,
+                tokens_used=ctx_tokens,
+                tokens_limit=max_ctx_tokens,
+                error_code=err_code,
+            )
+            raise LearningLLMFailureError(
+                err_code,
+                "구조화 평가 호출에 실패하여 세션 상태를 변경하지 않았습니다.",
+            ) from exc
+
+    # 8. Server state transition (no monotonic promotion, what_if restricted)
+    session_budget_exhausted = (
+        uncertain and llm_allowed and llm_calls_used >= max_llm_calls and not llm_used
+    )
+    final_state, next_action, session_status = compute_next_action_and_state(
+        scope=question.scope,
+        action=parsed_action,
+        evaluated_state=eval_state,
+        attempt_no=next_attempt_no,
+        max_attempts_per_question=max_attempts,
+        prev_next_action=prev_next_action,
+        has_next_question=next_q is not None,
+        next_question_scope=next_q.scope if next_q is not None else None,
+        session_budget_exhausted=session_budget_exhausted,
+        missing_points=missing,
+        contradiction_detected=contradiction_detected,
+    )
+
+    evidence_refs = [
+        {
+            "evidence_id": ev.id,
+            "locator": mask_sensitive_text(ev.locator),
+            "source_type": source_kinds.get(ev.source_id, "unknown"),
+        }
+        for ev in fetched_evidences[:_MAX_EVIDENCE_PER_ANSWER]
+    ]
+    feedback_text = _build_feedback_text(
+        next_action=next_action,
+        confirmed=confirmed,
+        missing=missing,
+        files=list(snapshot.get("files", [])),
+        llm_feedback=llm_feedback,
+    )
+
+    now = datetime.now(UTC)
+    attempt_row = LearningAttempt(
+        project_id=project.id,
+        session_id=session.id,
+        question_id=question.id,
+        attempt_no=next_attempt_no,
+        action=parsed_action.value,
+        idempotency_key=clean_idem,
+        answer_excerpt_masked=answer_excerpt,
+        answer_digest=answer_digest,
+        assessment=final_state.value,
+        confirmed_json=confirmed,
+        missing_json=missing,
+        next_action=next_action.value,
+        feedback_text=feedback_text,
+        evidence_refs_json=evidence_refs,
+        llm_used=llm_used,
+        created_at=now,
+    )
+    db.add(attempt_row)
+
+    if parsed_action in {LearningAction.HINT, LearningAction.EXPLAIN}:
+        # Asking for a hint/explanation is not an answer: keep the last assessed state so an
+        # unanswered question stays UNASSESSED (distinct from NEEDS_LEARNING).
+        final_state = LearningState(question.status)
+        attempt_row.assessment = final_state.value
+
+    question.status = final_state.value
+    question.attempt_count = next_attempt_no
+
+    budgets["llm_calls_used"] = llm_calls_used
+    budgets["total_attempts"] = int(budgets.get("total_attempts", 0)) + 1
+    if ctx_chars:
+        budgets["last_context_chars"] = ctx_chars
+        budgets["last_context_tokens"] = ctx_tokens
+    session.budgets_json = budgets
+
+    states = dict(session.states_json or {})
+    q_states = dict(states.get("questions", {}))
+    q_states[question.question_key] = final_state.value
+    states["questions"] = q_states
+
+    # flush() inside the try: a concurrent duplicate (idempotency key or attempt_no) is raised
+    # at the first flush, not at commit, and must still map to replay/409 instead of a 500.
+    try:
+        # Query only (scope, status) pairs of this session's questions (bounded <= max_questions)
+        db.flush()
+        all_q_pairs = db.execute(
+            select(LearningQuestion.scope, LearningQuestion.status).where(
+                LearningQuestion.session_id == session.id
+            )
+        ).all()
+        states["overall"] = compute_overall_session_state([(sc, st) for sc, st in all_q_pairs])
+        if session_status != SessionStatus.ACTIVE:
+            next_question_id: str | None = None
+            termination_reason: str | None = (
+                "budget_stop"
+                if next_action == NextAction.BUDGET_STOP
+                else "all_questions_completed"
+            )
+        elif next_q is not None and next_action in {
+            NextAction.NEXT_QUESTION,
+            NextAction.COUNTERFACTUAL,
+        }:
+            next_question_id = next_q.id
+            termination_reason = None
+        else:
+            next_question_id = question.id  # hint / explain ladder stays on this question
+            termination_reason = None
+        states["current_question_id"] = next_question_id
+        states["termination_reason"] = termination_reason
+        session.states_json = states
+        session.status = session_status.value
+        if next_q is not None and next_action in {
+            NextAction.NEXT_QUESTION,
+            NextAction.COUNTERFACTUAL,
+        }:
+            session.current_level = next_q.level
+        session.updated_at = now
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if clean_idem is not None:
+            # A concurrent request with the same key committed first: replay its result.
+            stored = db.scalar(
+                select(LearningAttempt).where(
+                    LearningAttempt.session_id == session.id,
+                    LearningAttempt.idempotency_key == clean_idem,
+                )
+            )
+            if (
+                stored is not None
+                and stored.question_id == question.id
+                and stored.answer_digest == answer_digest
+                and stored.action == parsed_action.value
+            ):
+                return _attempt_replay(stored, session, has_repo=has_repo)
+        raise IdempotencyConflictError("중복 요청 또는 시도 번호 충돌이 발생했습니다.") from exc
+
+    trace_status = (
+        "budget_stop"
+        if next_action == NextAction.BUDGET_STOP
+        else ("success" if final_state == LearningState.EXPLAINABLE else "retry")
+    )
+    _emit_learning_trace(
+        settings,
+        project_id=project.id,
+        session_id=session.id,
+        step="terminate" if session_status != SessionStatus.ACTIVE else "verify",
+        result_status=trace_status,
+        safe_args={
+            "question_key": question.question_key,
+            "attempt_no": next_attempt_no,
+            "assessment": final_state.value,
+            "next_action": next_action.value,
+            "llm_used": llm_used,
+            "evidence_count": len(evidence_refs),
+            "context_chars": ctx_chars,
+            "context_tokens": ctx_tokens,
+        },
+        attempt=next_attempt_no,
+        latency_ms=int((time.perf_counter() - started) * 1000),
+        llm_calls_used=llm_calls_used,
+        llm_calls_limit=max_llm_calls,
+        tokens_used=ctx_tokens,
+        tokens_limit=max_ctx_tokens,
+        evidence_refs=[ref["evidence_id"] for ref in evidence_refs],
+    )
+
+    return {
+        "session_id": session.id,
+        "question_id": question.id,
+        "attempt_no": next_attempt_no,
+        "action": parsed_action.value,
+        "assessment": final_state.value,
+        "confirmed": confirmed,
+        "missing": missing,
+        "next_action": next_action.value,
+        "feedback": feedback_text,
+        "evidence_refs": evidence_refs,
+        "session_status": session.status,
+        "termination_reason": termination_reason,
+        "allowed_next_tools": _compute_allowed_next_tools(session.status, has_repo=has_repo),
+        "next_question_id": next_question_id,
+        "llm_used": llm_used,
+        "idempotent_reused": False,
+        "budgets": session.budgets_json,
+    }
+
+
+def _attempt_replay(
+    attempt: LearningAttempt, session: LearningSession, *, has_repo: bool = False
+) -> dict[str, Any]:
+    """Stored result for an idempotent replay (0 new attempts, 0 LLM calls)."""
+    return {
+        "session_id": session.id,
+        "question_id": attempt.question_id,
+        "attempt_no": attempt.attempt_no,
+        "action": attempt.action,
+        "assessment": attempt.assessment,
+        "confirmed": attempt.confirmed_json,
+        "missing": attempt.missing_json,
+        "next_action": attempt.next_action,
+        "feedback": attempt.feedback_text,
+        "evidence_refs": attempt.evidence_refs_json,
+        "session_status": session.status,
+        "termination_reason": (session.states_json or {}).get("termination_reason"),
+        "allowed_next_tools": _compute_allowed_next_tools(session.status, has_repo=has_repo),
+        "next_question_id": (session.states_json or {}).get("current_question_id"),
+        "llm_used": attempt.llm_used,
+        "idempotent_reused": True,
+        "budgets": session.budgets_json,
+    }
+
+
+def get_learning_session_service(
+    db: Session,
+    *,
+    project_id: str,
+    session_id: str,
+    history_limit: int = _DEFAULT_HISTORY_LIMIT,
+) -> dict[str, Any]:
+    """Return session state, bounded questions, and minimal masked attempt history."""
+    session = _get_live_session(db, project_id=project_id, session_id=session_id)
+
+    capped_limit = max(1, min(history_limit, _MAX_HISTORY_LIMIT))
+    questions = db.scalars(
+        select(LearningQuestion)
+        .where(
+            LearningQuestion.project_id == project_id,
+            LearningQuestion.session_id == session_id,
+        )
+        .order_by(LearningQuestion.order_index.asc())
+    ).all()
+
+    recent_attempts = db.scalars(
+        select(LearningAttempt)
+        .where(
+            LearningAttempt.project_id == project_id,
+            LearningAttempt.session_id == session_id,
+        )
+        .order_by(LearningAttempt.created_at.desc(), LearningAttempt.attempt_no.desc())
+        .limit(capped_limit)
+    ).all()
+
+    project = db.get(Project, project_id)
+    has_repo = has_valid_repository(project) if project is not None else False
+    return {
+        "session_id": session.id,
+        "project_id": session.project_id,
+        "baseline_commit": session.baseline_commit,
+        "mode": session.mode,
+        "goal": session.goal,
+        "status": session.status,
+        "current_level": session.current_level,
+        "states": session.states_json,
+        "budgets": session.budgets_json,
+        "termination_reason": (session.states_json or {}).get("termination_reason"),
+        "allowed_next_tools": _compute_allowed_next_tools(session.status, has_repo=has_repo),
+        "retention_expires_at": session.retention_expires_at,
+        "questions": [_serialize_question(q) for q in questions],
+        "recent_attempts": [
+            {
+                "question_id": att.question_id,
+                "attempt_no": att.attempt_no,
+                "action": att.action,
+                "answer_excerpt_masked": att.answer_excerpt_masked,
+                "answer_digest": att.answer_digest,
+                "assessment": att.assessment,
+                "confirmed": att.confirmed_json,
+                "missing": att.missing_json,
+                "next_action": att.next_action,
+                "evidence_refs": att.evidence_refs_json,
+                "llm_used": att.llm_used,
+                "created_at": att.created_at,
+            }
+            for att in recent_attempts
+        ],
+    }
+
+
+def delete_learning_session_service(
+    db: Session,
+    *,
+    project_id: str,
+    session_id: str,
+) -> bool:
+    """Hard-delete a learning session (cascades to questions and attempts)."""
+    session = db.scalar(
+        select(LearningSession).where(
+            LearningSession.project_id == project_id,
+            LearningSession.id == session_id,
+        )
+    )
+    if session is None:
+        return False
+    db.delete(session)
+    db.commit()
+    return True
+
+
+def cleanup_expired_learning_sessions(
+    db: Session,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Delete expired learning sessions whose retention_expires_at has passed."""
+    cutoff = now or datetime.now(UTC)
+    stmt = delete(LearningSession).where(
+        LearningSession.retention_expires_at.is_not(None),
+        LearningSession.retention_expires_at <= cutoff,
+    )
+    result = db.execute(stmt)
+    db.commit()
+    return int(result.rowcount or 0)

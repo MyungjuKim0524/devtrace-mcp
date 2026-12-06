@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
 from app.agent.event_extractor import ExtractedEvent
+from app.domain.source_kinds import SOURCE_GROUP_GIT_CODE
 
 VerificationStatus = Literal[
     "DIRECT_OBSERVED",
@@ -28,10 +30,20 @@ def verify_claim_semantics(
     *,
     events: list[ExtractedEvent],
     has_code_or_test_evidence: bool,
+    source_groups: Iterable[str | None] | None = None,
     has_conflict: bool = False,
     previous_decision_id: str | None = None,
 ) -> SemanticVerificationOutput:
-    """Apply EVIDENCE_POLICY regression rules (approval != design, unverified AI done, reversal)."""
+    """Apply EVIDENCE_POLICY regression rules (approval != design, unverified AI done, reversal).
+
+    `has_code_or_test_evidence` lifts the IMPLEMENT/VERIFY `UNDETERMINED` cap and allows
+    `DIRECT_OBSERVED` (code evidence, or a cited tool call of the matching kind — TC-49).
+    `source_groups` are the TC-28 independence groups (`source_independence_group`) of the
+    evidence actually linked to the claim. `CORROBORATED` requires >= 2 distinct groups that
+    include git code; log-only evidence (any number of locators) is at most `DIRECT_OBSERVED`.
+    Omitting `source_groups` never yields `CORROBORATED` (conservative, C04).
+    """
+    groups = {g for g in (source_groups or ()) if g}
     if has_conflict or not events:
         return SemanticVerificationOutput(
             verification_status="UNDETERMINED",
@@ -60,7 +72,7 @@ def verify_claim_semantics(
             policy_notes=notes,
         )
 
-    if has_code_or_test_evidence and len({ev.evidence_locators[0] for ev in events}) >= 2:
+    if has_code_or_test_evidence and len(groups) >= 2 and SOURCE_GROUP_GIT_CODE in groups:
         return SemanticVerificationOutput(
             verification_status="CORROBORATED",
             linked_previous_decision_id=previous_decision_id if "REVISE" in actions else None,

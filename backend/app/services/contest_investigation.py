@@ -5,36 +5,51 @@ from __future__ import annotations
 import logging
 import threading
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.agent.harness import ExecutionBudget
 from app.agent.investigation_loop import run_investigation
 from app.core.config import Settings
-from app.db.models import AgentRun, Evidence, InvestigationJob, LlmUsageDaily, Project
+from app.db.models import (
+    AgentRun,
+    ExtractionWindow,
+    InvestigationJob,
+    LlmUsageDaily,
+    Project,
+    ToolTrace,
+)
+from app.domain.capabilities import project_has_verified_log
+from app.domain.consent import can_send_to_third_party_llm, resolve_project_consent
 from app.interfaces.llm import LLMClient
 from app.security.masking import mask_sensitive_text
 from app.services.contest_mcp_tools import resolve_accessible_project
 from app.services.contest_private_logs import cleanup_expired_private_projects
-from app.services.contest_repo_b import resolve_private_project_repo_context
 from app.services.llm_factory import (
     ContestProfileLLMDisabledError,
     LLMProjectContext,
     build_llm_client,
 )
-from app.services.llm_guard import SensitiveDataBlockedError
+from app.services.llm_guard import SensitiveDataBlockedError, prepare_outbound_excerpt
+from app.services.repo_context import resolve_crosscheck_repo_context
 from app.services.run_persistence import (
     build_unanalyzed_locator_windows,
     count_project_evidence_analysis,
     persist_investigation_outcome,
+    run_state_after_persist,
 )
-from app.tools.contest_mcp_common import cap_tool_response
+from app.tools.contest_mcp_common import (
+    cap_tool_response,
+    paginate_items,
+    response_text_length,
+)
 from app.tools.mcp_adapter import build_default_p0_registry
 from app.tools.scope_guard import ToolScopeContext
 from app.trace.db_sink import CompositeTraceSink
@@ -284,12 +299,10 @@ def process_investigation_job(
                 allowed_scope=proj.allowed_scope,
                 repo_root=None,
             )
+            consent = resolve_project_consent(proj)
             llm_ctx = LLMProjectContext(
                 is_real_project_data=True,
-                external_transfer_consent=(
-                    proj.external_transfer_consent_at is not None
-                    and proj.consent_scope == "contest_private_log"
-                ),
+                external_transfer_consent=can_send_to_third_party_llm(settings, consent),
                 redaction_file=settings.redaction_file,
             )
             llm_client = build_llm_client(
@@ -348,7 +361,7 @@ def process_investigation_job(
                     "analysis_status_label": result.analysis_status_label,
                 }
             else:
-                repo_root, allowed_scope = resolve_private_project_repo_context(db, settings, proj)
+                repo_root, allowed_scope = resolve_crosscheck_repo_context(db, settings, proj)
                 outcome = persist_investigation_outcome(
                     db,
                     project_id=proj.id,
@@ -357,6 +370,16 @@ def process_investigation_job(
                     result=result,
                     repo_root=repo_root,
                     allowed_scope=allowed_scope,
+                    summary_max_chars=settings.builder_event_summary_max_chars,
+                    crosscheck_commit_range=settings.crosscheck_commit_range,
+                )
+                run_row.counters = {
+                    **run_row.counters,
+                    "rejected_event_count": outcome["rejected_event_count"],
+                    "rejected_reasons": outcome["rejected_reasons"],
+                }
+                run_row.state, run_row.termination_reason = run_state_after_persist(
+                    run_row.state, run_row.termination_reason, outcome["verification_status"]
                 )
                 db.flush()
                 ev_counts = count_project_evidence_analysis(db, proj.id)
@@ -366,11 +389,9 @@ def process_investigation_job(
                     "events_with_verified_evidence": outcome["events_with_verified_evidence"],
                     "decision_count": outcome["decision_count"],
                     "claim_id": outcome["claim_id"],
-                    "verification_status": (
-                        result.verification.verification_status
-                        if result.verification is not None
-                        else "UNDETERMINED"
-                    ),
+                    "verification_status": outcome["verification_status"] or "UNDETERMINED",
+                    "rejected_event_count": outcome["rejected_event_count"],
+                    "rejected_reasons": outcome["rejected_reasons"],
                     "total_windows": result.total_windows,
                     "analyzed_windows": result.analyzed_windows,
                     "failed_windows": result.failed_windows,
@@ -398,9 +419,13 @@ def process_investigation_job(
                 error_code="OUTBOUND_BLOCKED",
                 error_message="외부 전송 보안 정책(llm_guard)에 의해 차단되었습니다.",
             )
-        except Exception:  # noqa: BLE001 - never expose secrets or log fragments
+        except Exception as exc:  # noqa: BLE001 - never expose secrets or log fragments
             db.rollback()
-            _logger.warning("Contest investigation job failed unexpectedly: job_id=%s", job_id)
+            _logger.warning(
+                "Contest investigation job failed unexpectedly (%s): job_id=%s",
+                type(exc).__name__,
+                job_id,
+            )
             _fail_job(
                 db,
                 job_id,
@@ -418,6 +443,33 @@ def _fail_job(db: Session, job_id: str, *, error_code: str, error_message: str) 
     job.error_message = error_message
     job.updated_at = datetime.now(UTC)
     db.commit()
+
+
+BUILDER_FLOW_STEPS: tuple[str, ...] = (
+    "get_log_window(project_id, project_token)로 분석 창을 받습니다.",
+    "submit_extracted_events(project_id, project_token, window_id, events)로 창의 사건을 "
+    "제출합니다(창이 남아 있으면 반복).",
+    'start_log_investigation(project_id, project_token, mode="finalize_builder_extraction")'
+    "로 최종 판정합니다.",
+)
+
+
+def _llm_disabled_response(reason: str) -> dict[str, Any]:
+    """TC-57 (1): server LLM off -> point the caller to the builder extraction flow (ADR-022).
+
+    The tool's default mode stays "server_llm" (contract unchanged); only guidance is added.
+    """
+    return {
+        "accepted": False,
+        "error": "LLM_INVESTIGATION_DISABLED",
+        "message": (
+            f'{reason} 빌더 추출 경로에서는 mode="finalize_builder_extraction"을 사용하세요: '
+            "get_log_window → submit_extracted_events → "
+            'start_log_investigation(mode="finalize_builder_extraction").'
+        ),
+        "recommended_mode": "finalize_builder_extraction",
+        "next_steps": list(BUILDER_FLOW_STEPS),
+    }
 
 
 def start_log_investigation_service(
@@ -453,46 +505,31 @@ def start_log_investigation_service(
                     "error": "PRIVATE_PROJECT_ONLY",
                     "message": "비공개 로그 프로젝트만 서버 LLM 조사를 실행할 수 있습니다.",
                 }
-            if (
-                proj.external_transfer_consent_at is None
-                or proj.consent_scope != "contest_private_log"
-            ):
+            consent = resolve_project_consent(proj)
+            if not consent.allows_third_party_llm:
                 return {
                     "accepted": False,
                     "error": "CONSENT_REQUIRED",
                     "message": (
-                        "외부 모델 전송 동의가 기록된 비공개 프로젝트만 조사를 실행할 수 있습니다."
+                        "외부 모델 전송 동의(consent_to_third_party_llm)가 기록된 "
+                        "비공개 프로젝트만 서버 LLM 조사를 실행할 수 있습니다."
                     ),
                 }
             if not settings.contest_llm_enabled:
-                return {
-                    "accepted": False,
-                    "error": "LLM_INVESTIGATION_DISABLED",
-                    "message": "서버 LLM 조사 기능 비활성 상태입니다.",
-                }
+                return _llm_disabled_response("서버 LLM 조사 기능 비활성 상태입니다.")
             if settings.profile == "contest" and (
                 settings.llm_provider != "gemini_free" or not settings.llm_api_key.strip()
             ):
-                return {
-                    "accepted": False,
-                    "error": "LLM_INVESTIGATION_DISABLED",
-                    "message": "서버 LLM 설정이 완료되지 않아 조사를 실행할 수 없습니다.",
-                }
-
-            ev_count = (
-                db.scalar(
-                    select(func.count())
-                    .select_from(Evidence)
-                    .where(Evidence.project_id == project_id)
+                return _llm_disabled_response(
+                    "서버 LLM 설정이 완료되지 않아 조사를 실행할 수 없습니다."
                 )
-                or 0
-            )
-            if ev_count == 0:
+
+            if not project_has_verified_log(db, project_id):
                 return {
                     "accepted": False,
-                    "error": "NO_LOG_EVIDENCE",
+                    "error": "LOG_REQUIRED",
                     "message": (
-                        "분석할 대화 로그 근거가 없습니다. "
+                        "역할 분석을 실행하려면 검증된 대화 로그가 필요합니다. "
                         "먼저 submit_session_log로 로그를 제출하세요."
                     ),
                 }
@@ -512,6 +549,21 @@ def start_log_investigation_service(
                     },
                     max_chars=settings.mcp_max_response_chars,
                 )
+
+            try:
+                for win in unanalyzed_windows:
+                    prepare_outbound_excerpt(
+                        win.excerpt,
+                        is_real_project_data=True,
+                        external_transfer_consent=consent.allows_third_party_llm,
+                        redaction_file=settings.redaction_file,
+                    )
+            except SensitiveDataBlockedError:
+                return {
+                    "accepted": False,
+                    "error": "OUTBOUND_BLOCKED",
+                    "message": "외부 전송 보안 정책(llm_guard)에 의해 차단되었습니다.",
+                }
 
             quota_err = check_llm_daily_quota_available(
                 db, settings, project_id=project_id, now=now
@@ -597,6 +649,114 @@ def start_log_investigation_service(
     )
 
 
+def build_investigation_trace_envelope(
+    db: Session,
+    settings: Settings,
+    *,
+    project_id: str,
+    run_id: str | None,
+    job_status: str,
+    job_summary: dict[str, Any] | None = None,
+    trace_cursor: str | None = None,
+    trace_limit: int | None = None,
+) -> dict[str, Any]:
+    """Build sanitized, paginated execution trace and builder extraction summary (TC-36)."""
+    run: AgentRun | None = None
+    trace_rows: list[ToolTrace] = []
+    if run_id:
+        run = db.scalar(
+            select(AgentRun).where(AgentRun.id == run_id, AgentRun.project_id == project_id)
+        )
+        if run is not None:
+            trace_rows = db.scalars(
+                select(ToolTrace)
+                .where(ToolTrace.run_id == run.id, ToolTrace.project_id == project_id)
+                .order_by(ToolTrace.created_at.asc(), ToolTrace.attempt.asc(), ToolTrace.id.asc())
+            ).all()
+
+    run_counters = dict(run.counters or {}) if run is not None else {}
+    run_budget = dict(run.budget or {}) if run is not None else {}
+
+    items: list[dict[str, Any]] = []
+    # Tool-call error codes (ToolTrace) and event rejection reasons (validation) are different
+    # things: keep them in separate counters so a tool timeout is never shown as a rejection.
+    tool_error_counts: Counter[str] = Counter()
+    rejection_counts: Counter[str] = Counter()
+    for row in trace_rows:
+        err_code = mask_sensitive_text(row.error_code) if row.error_code else None
+        if err_code:
+            tool_error_counts[err_code] += 1
+        usage = row.usage if isinstance(row.usage, dict) else {}
+        items.append(
+            {
+                "step": mask_sensitive_text(row.step),
+                "tool_name": mask_sensitive_text(row.tool_name) if row.tool_name else None,
+                "result_status": row.result_status,
+                "error_code": err_code,
+                "created_at": row.created_at.isoformat(),
+                "budget_snapshot": {
+                    "iterations": int(usage.get("iterations", run_counters.get("iterations", 0))),
+                    "tool_calls": int(usage.get("tool_calls", run_counters.get("tool_calls", 0))),
+                    "max_iterations": int(run_budget.get("max_iterations", 0)),
+                    "max_tool_calls": int(run_budget.get("max_tool_calls", 0)),
+                },
+            }
+        )
+
+    windows = db.scalars(
+        select(ExtractionWindow)
+        .where(ExtractionWindow.project_id == project_id)
+        .order_by(ExtractionWindow.issued_at.asc(), ExtractionWindow.id.asc())
+    ).all()
+    if isinstance(job_summary, dict) and isinstance(job_summary.get("rejected_reasons"), dict):
+        for code, cnt in job_summary["rejected_reasons"].items():
+            if isinstance(cnt, int) and cnt > 0:
+                rejection_counts[mask_sensitive_text(str(code))] += cnt
+
+    page = paginate_items(
+        items,
+        cursor=trace_cursor,
+        limit=trace_limit,
+        default_limit=settings.mcp_default_page_size,
+        max_limit=settings.mcp_max_page_size,
+    )
+    return {
+        "items": page["items"],
+        "has_more": page["has_more"],
+        "next_cursor": page["next_cursor"],
+        "total_count": page["total_count"],
+        "builder_extraction": {
+            "windows_issued": len(windows),
+            "windows_submitted": sum(1 for w in windows if w.status == "SUBMITTED"),
+            "windows_submitted_empty": sum(1 for w in windows if w.status == "SUBMITTED_EMPTY"),
+            "windows_exhausted": sum(1 for w in windows if w.status == "EXHAUSTED"),
+            "rejected_total": sum(w.rejected_count for w in windows),
+            "windows_unsubmitted": sum(
+                1 for w in windows if w.status not in {"SUBMITTED", "SUBMITTED_EMPTY"}
+            ),
+            "window_attempts": [
+                {
+                    "window_id": w.id,
+                    "status": w.status,
+                    "attempts": w.attempts,
+                    "rejected_count": w.rejected_count,
+                }
+                for w in windows
+            ],
+            "rejection_reason_counts": dict(sorted(rejection_counts.items())),
+            "rejection_reason_counts_scope": (
+                "서버 사건 검증에서 거절된 사유 코드별 건수(작업 요약 기준). "
+                "빌더 제출 거절은 창별 rejected_count로만 집계되며 사유 코드는 "
+                "submit_extracted_events 응답에서 확인합니다."
+            ),
+            "tool_error_counts": dict(sorted(tool_error_counts.items())),
+            "termination_reason": run.termination_reason if run is not None else None,
+            "analysis_status": job_status,
+            "analysis_status_label": _STATUS_LABELS.get(job_status, job_status),
+        },
+    }
+
+
 def get_investigation_status_service(
     db: Session,
     settings: Settings,
@@ -604,6 +764,9 @@ def get_investigation_status_service(
     project_id: str,
     project_token: str,
     job_id: str,
+    include_trace: bool = False,
+    trace_cursor: str | None = None,
+    trace_limit: int | None = None,
 ) -> dict[str, Any]:
     """Return DB-persisted status and windowed analysis summary for a private project job."""
     _safe_cleanup_expired(db, settings)
@@ -644,4 +807,26 @@ def get_investigation_status_service(
         "created_at": job.created_at.isoformat(),
         "updated_at": job.updated_at.isoformat(),
     }
+    if include_trace:
+        limit = trace_limit
+        while True:
+            try:
+                payload["trace"] = build_investigation_trace_envelope(
+                    db,
+                    settings,
+                    project_id=job.project_id,
+                    run_id=job.run_id,
+                    job_status=job.status,
+                    job_summary=job.summary if isinstance(job.summary, dict) else None,
+                    trace_cursor=trace_cursor,
+                    trace_limit=limit,
+                )
+            except ValueError as exc:
+                return {"error": "INVALID_CURSOR", "message": str(exc)}
+            # The trace page is nested, so cap_tool_response cannot fix its cursor. Shrink the
+            # page instead of letting the cap halve it (which would skip items between pages).
+            kept = len(payload["trace"]["items"])
+            if kept <= 1 or response_text_length(payload) <= settings.mcp_max_response_chars:
+                break
+            limit = max(1, kept // 2)
     return cap_tool_response(payload, max_chars=settings.mcp_max_response_chars)

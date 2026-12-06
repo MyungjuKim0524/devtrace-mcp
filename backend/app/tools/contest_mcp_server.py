@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import functools
 import logging
+import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
+import anyio.to_thread
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from sqlalchemy.orm import Session, sessionmaker
@@ -22,6 +24,12 @@ from app.services.contest_investigation import (
     get_investigation_status_service,
     start_log_investigation_service,
 )
+from app.services.contest_learning import (
+    answer_learning_question_contest,
+    delete_learning_session_contest,
+    get_learning_session_contest,
+    start_learning_session_contest,
+)
 from app.services.contest_mcp_tools import (
     get_contribution_report_service,
     get_decision_trace_service,
@@ -29,6 +37,7 @@ from app.services.contest_mcp_tools import (
     get_learning_question_service,
     get_project_structure_service,
     list_demo_projects_service,
+    read_repo_file_service,
     search_evidence_service,
     submit_review_service,
     verify_claim_service,
@@ -36,6 +45,7 @@ from app.services.contest_mcp_tools import (
 from app.services.contest_private_logs import (
     create_private_project_service,
     delete_private_project_service,
+    preview_session_log_service,
     submit_session_log_service,
 )
 from app.services.contest_repo_b import (
@@ -48,18 +58,30 @@ _logger = logging.getLogger(__name__)
 _INTERNAL_ERROR_MESSAGE = "요청을 처리하지 못했습니다. 잠시 후 다시 시도하세요."
 
 
-def _safe_tool(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
-    """Return a safe error envelope instead of raw exception text.
+# FastMCP calls synchronous tools directly on the event loop, so a git subprocess or a long
+# finalize would stall every other request (including /api/v1/health, the hosting liveness
+# probe). Tools run in a worker thread instead. This lock keeps tool execution serialized
+# exactly as before: the services' read-check-write steps (daily quotas, window attempts) were
+# written for, and tested under, one-at-a-time execution.
+_TOOL_EXECUTION_LOCK = threading.Lock()
+
+
+def _safe_tool(fn: Callable[..., dict[str, Any]]) -> Callable[..., Awaitable[dict[str, Any]]]:
+    """Run a sync tool off the event loop and return a safe error envelope on failure.
 
     FastMCP otherwise sends ``str(exc)`` to the client, which can include SQL statements,
     bound parameters (log excerpts, token hashes) or server paths. Only the exception class
     and a reference id are logged; the client gets the reference id to report.
     """
 
+    def _run_serialized(kwargs: dict[str, Any]) -> dict[str, Any]:
+        with _TOOL_EXECUTION_LOCK:
+            return fn(**kwargs)
+
     @functools.wraps(fn)
-    def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    async def wrapper(**kwargs: Any) -> dict[str, Any]:
         try:
-            return fn(*args, **kwargs)
+            return await anyio.to_thread.run_sync(_run_serialized, kwargs)
         except Exception as exc:  # noqa: BLE001 - boundary: never leak internals to clients
             ref = uuid.uuid4().hex[:12]
             _logger.warning(
@@ -112,8 +134,11 @@ def create_contest_mcp_server(
         cursor: str | None = None,
         limit: int | None = None,
         project_token: str | None = None,
+        needs_review: bool = False,
     ) -> dict[str, Any]:
         """프로젝트의 사건·결정·주장 요약과 검증 상태별 개수를 페이지 단위로 반환합니다.
+        needs_review=true면 검토 대기 항목(UNDETERMINED 주장·결정 연결·미분석 범위)을
+        반환합니다.
 
         예시: get_contribution_report(project_id="demo-proj-1", limit=10)
         """
@@ -125,6 +150,7 @@ def create_contest_mcp_server(
                 cursor=cursor,
                 limit=limit,
                 project_token=project_token,
+                needs_review=needs_review,
             )
 
     @mcp.tool()
@@ -240,6 +266,34 @@ def create_contest_mcp_server(
 
     @mcp.tool()
     @_safe_tool
+    def read_repo_file(
+        project_id: str,
+        path: str,
+        start_line: int = 1,
+        end_line: int | None = None,
+        project_token: str | None = None,
+    ) -> dict[str, Any]:
+        """등록된 공개 저장소(경로 B) 또는 저장소가 연결된 비공개 프로젝트의 파일을
+        기준 커밋 고정 줄 범위로 읽고, 읽은 범위를 서버 발급 코드 근거(git_code)로
+        등록합니다. get_project_structure로 파일을 고른 뒤 실제 구현·요청 흐름을
+        확인할 때 사용하세요. 한 번에 최대 200줄까지 읽습니다.
+
+        예시: read_repo_file(project_id="pub-1234abcd", path="src/main.py",
+                             start_line=1, end_line=80)
+        """
+        with session_factory() as db:
+            return read_repo_file_service(
+                db,
+                settings,
+                project_id=project_id,
+                path=path,
+                start_line=start_line,
+                end_line=end_line,
+                project_token=project_token,
+            )
+
+    @mcp.tool()
+    @_safe_tool
     def get_learning_question(
         project_id: str,
         level: str | None = None,
@@ -262,6 +316,118 @@ def create_contest_mcp_server(
                 level=level,
                 cursor=cursor,
                 limit=limit,
+                project_token=project_token,
+            )
+
+    @mcp.tool()
+    @_safe_tool
+    def start_learning_session(
+        project_id: str,
+        project_token: str | None = None,
+        mode: str = "learning",
+        goal: str = "",
+        level: str | None = None,
+    ) -> dict[str, Any]:
+        """프로젝트 근거로 L1~L5 소크라테스 학습 세션을 만들고 첫 질문을 반환합니다.
+
+        서버가 평가·힌트·재질문·종료를 결정합니다. 받은 session_id와 question.question_id로
+        answer_learning_question을 호출하고, 응답의 next_question_id가 가리키는 질문을
+        이어서 묻습니다. 비공개 프로젝트는 project_token이 필요합니다. 점수·%는 없습니다.
+        mode: learning | technical_defense. level: L1~L5(생략 시 전체).
+        예시: start_learning_session(project_id="demo-proj-1", level="L3")
+        """
+        with session_factory() as db:
+            return start_learning_session_contest(
+                db,
+                settings,
+                project_id=project_id,
+                project_token=project_token,
+                mode=mode,
+                goal=goal,
+                level=level,
+            )
+
+    @mcp.tool()
+    @_safe_tool
+    def answer_learning_question(
+        project_id: str,
+        session_id: str,
+        question_id: str,
+        answer: str = "",
+        action: str = "answer",
+        idempotency_key: str | None = None,
+        expected_attempt_version: int | None = None,
+        project_token: str | None = None,
+    ) -> dict[str, Any]:
+        """학습 질문에 대한 사용자 답변을 서버가 근거와 대조해 평가하고 다음 단계를 정합니다.
+
+        action: answer(답변) | hint(힌트 요청) | explain(설명 요청) | skip(건너뛰기).
+        응답의 next_action(CONCEPT_HINT·EVIDENCE_HINT·EXPLAIN_AND_REVERIFY·NEXT_QUESTION·
+        COUNTERFACTUAL·BUDGET_STOP·SESSION_COMPLETE)과 feedback을 그대로 전달하고,
+        next_question_id 질문으로 이어갑니다(null이면 세션 종료). 같은 답변을 다시 보낼 때는
+        같은 idempotency_key를 쓰면 시도 횟수가 늘지 않습니다. 서버가 안내한 현재 질문에만
+        답할 수 있고(다르면 QUESTION_NOT_CURRENT), expected_attempt_version에 그 질문의 현재
+        시도 횟수(새 질문은 0, 같은 질문을 이어가면 직전 응답의 attempt_no)를 넘기면 그사이
+        바뀐 상태에 대한 중복 제출을 거절합니다. 다음에 쓸 수
+        있는 도구는 allowed_next_tools만입니다. 사용자의 말로만 답하게 하고 에이전트가 대신
+        답하지 않습니다.
+        예시: answer_learning_question(project_id="demo-proj-1", session_id="...",
+        question_id="...", answer="요청은 라우터에서 검증 후 저장됩니다.")
+        """
+        with session_factory() as db:
+            return answer_learning_question_contest(
+                db,
+                session_factory,
+                settings,
+                project_id=project_id,
+                session_id=session_id,
+                question_id=question_id,
+                answer=answer,
+                action=action,
+                idempotency_key=idempotency_key,
+                expected_attempt_version=expected_attempt_version,
+                project_token=project_token,
+            )
+
+    @mcp.tool()
+    @_safe_tool
+    def get_learning_session(
+        project_id: str,
+        session_id: str,
+        history_limit: int = 5,
+        project_token: str | None = None,
+    ) -> dict[str, Any]:
+        """학습 세션의 상태·질문 목록·최근 시도(마스킹 발췌만, 최대 20건)를 반환합니다.
+
+        예시: get_learning_session(project_id="demo-proj-1", session_id="...")
+        """
+        with session_factory() as db:
+            return get_learning_session_contest(
+                db,
+                settings,
+                project_id=project_id,
+                session_id=session_id,
+                history_limit=history_limit,
+                project_token=project_token,
+            )
+
+    @mcp.tool()
+    @_safe_tool
+    def delete_learning_session(
+        project_id: str,
+        session_id: str,
+        project_token: str | None = None,
+    ) -> dict[str, Any]:
+        """학습 세션과 그 질문·답변 기록을 즉시 삭제합니다.
+
+        예시: delete_learning_session(project_id="demo-proj-1", session_id="...")
+        """
+        with session_factory() as db:
+            return delete_learning_session_contest(
+                db,
+                settings,
+                project_id=project_id,
+                session_id=session_id,
                 project_token=project_token,
             )
 
@@ -300,14 +466,20 @@ def create_contest_mcp_server(
     @_safe_tool
     def create_private_project(
         name: str,
-        consent_to_external_llm: bool,
+        consent_to_external_llm: bool = False,
         repository_url: str | None = None,
+        consent_to_store_masked_excerpts: bool | None = None,
+        consent_to_builder_processing: bool | None = None,
+        consent_to_third_party_llm: bool | None = None,
     ) -> dict[str, Any]:
         """비공개 프로젝트를 생성하고 1회용 project_token을 반환합니다.
 
-        외부 모델 전송 동의(consent_to_external_llm=True)가 필수이며,
-        로그는 마스킹된 근거로만 저장되고 원문은 보관하지 않습니다.
-        예시: create_private_project(name="my-session", consent_to_external_llm=True)
+        마스킹 발췌 저장 동의(consent_to_store_masked_excerpts=True)와 빌더 처리 동의
+        (consent_to_builder_processing=True)가 필요하며, 제3자 LLM 전송 동의
+        (consent_to_third_party_llm)는 선택입니다. 기존 consent_to_external_llm=True도
+        호환됩니다. 로그는 마스킹된 근거로만 저장되고 원문은 보관하지 않습니다.
+        예시: create_private_project(name="my-session",
+        consent_to_store_masked_excerpts=True, consent_to_builder_processing=True)
         """
         with session_factory() as db:
             return create_private_project_service(
@@ -315,7 +487,35 @@ def create_contest_mcp_server(
                 settings,
                 name=name,
                 consent_to_external_llm=consent_to_external_llm,
+                consent_to_store_masked_excerpts=consent_to_store_masked_excerpts,
+                consent_to_builder_processing=consent_to_builder_processing,
+                consent_to_third_party_llm=consent_to_third_party_llm,
                 repository_url=repository_url,
+            )
+
+    @mcp.tool()
+    @_safe_tool
+    def preview_session_log(
+        project_id: str,
+        project_token: str,
+        content: str,
+        log_format: str = "claude_code_jsonl",
+        redact_terms: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """비공개 프로젝트에 저장하기 전 parse→redact→mask 결과를 미리보기합니다.
+
+        DB 저장·LLM·할당량 소비는 0입니다. 1회용 preview_token, masked_preview,
+        탐지 유형/건수, 잘림 정보, 처리 고지(processing_disclosure)를 반환합니다.
+        """
+        with session_factory() as db:
+            return preview_session_log_service(
+                db,
+                settings,
+                project_id=project_id,
+                project_token=project_token,
+                content=content,
+                log_format=log_format,
+                redact_terms=redact_terms,
             )
 
     @mcp.tool()
@@ -326,11 +526,18 @@ def create_contest_mcp_server(
         content: str,
         log_format: str = "claude_code_jsonl",
         redact_terms: list[str] | None = None,
+        mode: str = "confirm",
+        preview_token: str | None = None,
     ) -> dict[str, Any]:
-        """비공개 프로젝트에 대화 로그 조각을 마스킹된 근거로 저장합니다(원문·가릴 단어 미보관).
+        """미리보기로 확인받은 대화 로그 조각을 마스킹된 근거로 저장합니다(원문·가릴 단어 미보관).
 
+        먼저 preview_session_log로 마스킹 결과를 사용자에게 보여 확인받고, 받은 1회용
+        preview_token과 같은 content·log_format·redact_terms로 호출해야 저장됩니다.
+        preview_token이 없으면 PREVIEW_REQUIRED로 거절합니다.
+        mode: confirm(기본, preview_token 검증 저장) | preview(미리보기).
         log_format: claude_code_jsonl 또는 plain_text.
-        예시: submit_session_log(project_id="prv-...", project_token="dtp_...", content="...")
+        예시: submit_session_log(project_id="prv-...", project_token="dtp_...", content="...",
+        preview_token="...")
         """
         with session_factory() as db:
             return submit_session_log_service(
@@ -341,6 +548,8 @@ def create_contest_mcp_server(
                 content=content,
                 log_format=log_format,
                 redact_terms=redact_terms,
+                mode=mode,
+                preview_token=preview_token,
             )
 
     @mcp.tool()
@@ -406,9 +615,13 @@ def create_contest_mcp_server(
         project_id: str,
         project_token: str,
         job_id: str,
+        include_trace: bool = False,
+        trace_cursor: str | None = None,
+        trace_limit: int | None = None,
     ) -> dict[str, Any]:
-        """비공개 프로젝트의 서버 LLM 조사 작업 상태와 분석·미분석 창 집계를 조회합니다.
+        """비공개 프로젝트의 조사 작업 상태와 분석·미분석 창 집계를 조회합니다.
 
+        include_trace=true면 실행 기록(trace 봉투)과 빌더 추출 요약을 함께 반환합니다.
         미분석 창·메시지가 있는 경우 '사건 없음'이 아니라 미분석 구간 사유를 함께 반환합니다.
         예시: get_investigation_status(
         project_id="prv-...", project_token="dtp_...", job_id="inv-...")
@@ -420,6 +633,9 @@ def create_contest_mcp_server(
                 project_id=project_id,
                 project_token=project_token,
                 job_id=job_id,
+                include_trace=include_trace,
+                trace_cursor=trace_cursor,
+                trace_limit=trace_limit,
             )
 
     @mcp.tool()

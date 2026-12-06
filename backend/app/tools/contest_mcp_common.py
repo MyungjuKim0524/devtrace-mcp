@@ -13,6 +13,8 @@ from collections import defaultdict, deque
 from collections.abc import Sequence
 from typing import Any
 
+import pydantic_core
+
 
 def verify_api_key_header(provided: str | None, expected: str) -> bool:
     """Compare API key header in constant time to prevent timing side-channels."""
@@ -96,7 +98,18 @@ def paginate_items[T](
 
 
 def _json_len(value: Any) -> int:
-    return len(json.dumps(value, ensure_ascii=False, default=str))
+    """Length of the text the client actually receives.
+
+    FastMCP serializes dict results with ``pydantic_core.to_json(..., indent=2)``; measuring
+    compact JSON under-counted by 5~25% so a capped response could still exceed the builder's
+    6,000-character tool-result limit and arrive cut off mid-JSON (2026-12-05 builder answer).
+    """
+    return len(pydantic_core.to_json(value, fallback=str, indent=2).decode())
+
+
+def response_text_length(value: Any) -> int:
+    """Public alias: characters the MCP client receives for this tool result."""
+    return _json_len(value)
 
 
 def _collect_nested_lists(

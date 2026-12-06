@@ -8,9 +8,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.agent.deterministic_plan import DeterministicPlan
@@ -21,9 +22,21 @@ from app.db.models import (
     AgentRun,
     Claim,
     Evidence,
+    PreviewTokenUse,
     Project,
     Source,
     ToolTrace,
+)
+from app.domain.capabilities import (
+    compute_project_capabilities,
+    fetch_verified_log_project_ids,
+    project_has_verified_log,
+)
+from app.domain.consent import (
+    build_profile_consent_policy,
+    is_third_party_llm_active,
+    normalize_consent_inputs,
+    resolve_project_consent,
 )
 from app.domain.source_kinds import CONVERSATION_LOG_KINDS, SOURCE_KIND_CLAUDE_CODE_JSONL
 from app.repositories.project_repo import ProjectRepository
@@ -32,9 +45,35 @@ from app.security.masking import (
     sanitize_repository_ref_for_display,
     scan_sensitive_findings,
 )
+from app.services.contest_private_logs import (
+    apply_inline_redaction,
+    issue_local_preview_token,
+    verify_local_preview_token,
+)
+from app.services.learning_service import (
+    AnswerTooLargeError,
+    BaselineMismatchError,
+    IdempotencyConflictError,
+    InsufficientGroundingError,
+    LearningLLMFailureError,
+    LearningNotFoundError,
+    LearningValidationError,
+    QuestionNotCurrentError,
+    SessionClosedError,
+    create_learning_session_service,
+    delete_learning_session_service,
+    get_learning_session_service,
+    submit_learning_answer_service,
+)
 from app.services.llm_factory import LLMProjectContext, build_llm_client
-from app.services.llm_guard import SensitiveDataBlockedError
-from app.services.log_parser import LogParseError, normalize_speaker_role, parse_claude_code_jsonl
+from app.services.llm_guard import SensitiveDataBlockedError, prepare_outbound_excerpt
+from app.services.log_parser import (
+    LogParseError,
+    normalize_speaker_role,
+    parse_claude_code_jsonl,
+    stored_excerpt_source_text,
+)
+from app.services.repo_context import resolve_crosscheck_repo_context
 from app.services.repo_registration import RepoRegistrationError, validate_repo_registration
 from app.services.report_service import build_project_report
 from app.services.review_service import ReviewResumeError, submit_review_and_resume
@@ -42,6 +81,7 @@ from app.services.run_persistence import (
     build_unanalyzed_locator_windows,
     count_project_evidence_analysis,
     persist_investigation_outcome,
+    run_state_after_persist,
 )
 from app.tools.mcp_adapter import build_default_p0_registry
 from app.tools.scope_guard import ToolScopeContext
@@ -65,11 +105,23 @@ class CreateProjectBody(BaseModel):
     baseline_commit: str = Field(min_length=4, max_length=64)
     allowed_scope: list[str] = Field(min_length=1)
     external_transfer_consent: bool = False
+    consent_to_store_masked_excerpts: bool | None = None
+    consent_to_builder_processing: bool | None = None
+    consent_to_third_party_llm: bool | None = None
+
+
+class PreviewSourceBody(BaseModel):
+    external_id: str = Field(default="preview.jsonl", min_length=1, max_length=255)
+    raw_jsonl: str = Field(min_length=1)
+    redact_terms: list[str] = Field(default_factory=list)
 
 
 class CreateSourceBody(BaseModel):
     external_id: str = Field(min_length=1, max_length=255)
     raw_jsonl: str = Field(min_length=1)
+    mode: Literal["confirm", "submit"] | None = None
+    preview_token: str | None = None
+    redact_terms: list[str] = Field(default_factory=list)
 
 
 class RescanBody(BaseModel):
@@ -99,19 +151,50 @@ def _api_error(status: int, code: str, message: str) -> HTTPException:
     )
 
 
+@router.get("/profile")
+def get_profile_policy(
+    cfg: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, Any]:
+    """Return profile-specific processing actor, form, retention, and capability rules."""
+    return build_profile_consent_policy(cfg).model_dump(mode="json")
+
+
 @router.get("/projects")
 def list_projects(
     db: Annotated[Session, Depends(get_db_session)],
 ) -> list[dict[str, Any]]:
     rows = db.scalars(select(Project).order_by(Project.created_at.desc())).all()
+    if not rows:
+        return []
+
+    project_ids = [p.id for p in rows]
+    # One query that returns only the newest run per project (not every historical run row).
+    ranked_runs = (
+        select(
+            AgentRun.project_id.label("project_id"),
+            AgentRun.state.label("state"),
+            func.row_number()
+            .over(partition_by=AgentRun.project_id, order_by=AgentRun.created_at.desc())
+            .label("rn"),
+        )
+        .where(AgentRun.project_id.in_(project_ids))
+        .subquery()
+    )
+    latest_run_by_project: dict[str, str] = {
+        pid: state
+        for pid, state in db.execute(
+            select(ranked_runs.c.project_id, ranked_runs.c.state).where(ranked_runs.c.rn == 1)
+        ).all()
+    }
+
+    log_project_ids = fetch_verified_log_project_ids(db, project_ids)
+
     out: list[dict[str, Any]] = []
     for p in rows:
-        latest_run = db.scalar(
-            select(AgentRun)
-            .where(AgentRun.project_id == p.id)
-            .order_by(AgentRun.created_at.desc())
-            .limit(1)
+        capabilities, missing_inputs = compute_project_capabilities(
+            p, has_verified_log=(p.id in log_project_ids)
         )
+        consent_state = resolve_project_consent(p)
         out.append(
             {
                 "project_id": p.id,
@@ -122,7 +205,10 @@ def list_projects(
                 ),
                 "baseline_commit": p.baseline_commit,
                 "allowed_scope": p.allowed_scope,
-                "latest_run_state": latest_run.state if latest_run else None,
+                "latest_run_state": latest_run_by_project.get(p.id),
+                "available_capabilities": capabilities,
+                "missing_inputs": missing_inputs,
+                "consent": consent_state.model_dump(mode="json"),
             }
         )
     return out
@@ -133,7 +219,7 @@ def create_project(
     body: CreateProjectBody,
     db: Annotated[Session, Depends(get_db_session)],
     cfg: Annotated[Settings, Depends(get_settings)],
-) -> dict[str, str]:
+) -> dict[str, Any]:
     project_id = uuid.uuid4().hex[:16]
     clone_dir = cfg.repos_dir / project_id if body.source_type == "remote_url" else None
     try:
@@ -151,6 +237,15 @@ def create_project(
     except RepoRegistrationError as exc:
         raise _api_error(400, "INVALID_REGISTRATION", str(exc)) from exc
 
+    now = datetime.now(UTC)
+    consent = normalize_consent_inputs(
+        consent_to_store_masked_excerpts=body.consent_to_store_masked_excerpts,
+        consent_to_builder_processing=body.consent_to_builder_processing,
+        consent_to_third_party_llm=body.consent_to_third_party_llm,
+        legacy_external_transfer_consent=body.external_transfer_consent,
+        legacy_scope="masked_minimal_excerpt",
+        now=now,
+    )
     proj = Project(
         id=project_id,
         name=body.name.strip(),
@@ -158,12 +253,23 @@ def create_project(
         repository_ref=validated.repository_ref,
         baseline_commit=validated.baseline_commit,
         allowed_scope=validated.allowed_scope,
-        external_transfer_consent_at=datetime.now(UTC) if body.external_transfer_consent else None,
-        consent_scope="masked_minimal_excerpt",
+        external_transfer_consent_at=consent.third_party_llm.timestamp,
+        consent_scope="masked_minimal_excerpt" if consent.allows_third_party_llm else None,
+        consent_to_store_masked_excerpts=consent.store_masked_excerpts.value,
+        consent_to_store_masked_excerpts_at=consent.store_masked_excerpts.timestamp,
+        consent_to_builder_processing=consent.builder_processing.value,
+        consent_to_builder_processing_at=consent.builder_processing.timestamp,
+        consent_to_third_party_llm=consent.third_party_llm.value,
+        consent_to_third_party_llm_at=consent.third_party_llm.timestamp,
     )
     db.add(proj)
     db.commit()
-    return {"project_id": proj.id}
+    capabilities, missing_inputs = compute_project_capabilities(proj, has_verified_log=False)
+    return {
+        "project_id": proj.id,
+        "available_capabilities": capabilities,
+        "missing_inputs": missing_inputs,
+    }
 
 
 @router.delete("/projects/{project_id}")
@@ -204,6 +310,83 @@ def list_sources(
     ]
 
 
+@router.post("/projects/{project_id}/sources/preview")
+def preview_source(
+    project_id: str,
+    body: PreviewSourceBody,
+    db: Annotated[Session, Depends(get_db_session)],
+    cfg: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, Any]:
+    """Run parse->redact->mask preview with zero DB writes and zero LLM calls."""
+    proj = db.get(Project, project_id)
+    if proj is None:
+        raise _api_error(404, "PROJECT_NOT_FOUND", "프로젝트를 찾을 수 없습니다.")
+    max_bytes = cfg.max_log_file_mb * 1024 * 1024
+    if len(body.raw_jsonl.encode("utf-8")) > max_bytes:
+        raise _api_error(
+            413,
+            "LOG_TOO_LARGE",
+            f"로그 파일은 최대 {cfg.max_log_file_mb}MB까지 업로드할 수 있습니다.",
+        )
+    try:
+        parsed = parse_claude_code_jsonl(body.raw_jsonl)
+    except LogParseError as exc:
+        raise _api_error(422, "INVALID_LOG_FORMAT", str(exc)) from exc
+
+    token_bundle, token_err = issue_local_preview_token(
+        cfg,
+        proj,
+        content=body.raw_jsonl,
+        log_format=SOURCE_KIND_CLAUDE_CODE_JSONL,
+        redact_terms=body.redact_terms,
+    )
+    if token_err is not None or token_bundle is None:
+        err = token_err or {"error": "LOG_PREVIEW_FAILED", "message": "미리보기에 실패했습니다."}
+        raise _api_error(422, err["error"], err["message"])
+
+    by_type: dict[str, int] = {}
+    findings_total = 0
+    masked_preview: list[dict[str, str]] = []
+    used_chars = 0
+    for msg in parsed.messages:
+        redacted_text = (
+            apply_inline_redaction(msg.text, body.redact_terms) if body.redact_terms else msg.text
+        )
+        for f in scan_sensitive_findings(redacted_text, locator=msg.locator):
+            findings_total += 1
+            by_type[f.pattern_type] = by_type.get(f.pattern_type, 0) + 1
+        if len(masked_preview) < cfg.preview_max_messages:
+            excerpt = mask_sensitive_text(
+                stored_excerpt_source_text(redacted_text, msg.tool_names)
+            )[:400]
+            if not masked_preview or used_chars + len(excerpt) <= cfg.preview_max_chars:
+                masked_preview.append(
+                    {
+                        "speaker_role": normalize_speaker_role(msg.role),
+                        "locator": msg.locator,
+                        "masked_excerpt": excerpt[: cfg.preview_max_chars],
+                    }
+                )
+                used_chars += len(excerpt)
+
+    return {
+        "project_id": project_id,
+        "external_id": mask_sensitive_text(body.external_id),
+        "log_format": SOURCE_KIND_CLAUDE_CODE_JSONL,
+        "masked_preview": masked_preview,
+        "findings": {"total": findings_total, "by_type": by_type},
+        "truncation": {
+            "total_parsed_messages": len(parsed.messages),
+            "preview_messages_shown": len(masked_preview),
+            "preview_truncated": len(masked_preview) < len(parsed.messages),
+        },
+        "processing_disclosure": token_bundle["processing_disclosure"],
+        "preview_token": token_bundle["preview_token"],
+        "expires_in_seconds": token_bundle["expires_in_seconds"],
+        "notice": token_bundle["notice"],
+    }
+
+
 @router.post("/projects/{project_id}/sources", status_code=201)
 def create_source(
     project_id: str,
@@ -211,8 +394,33 @@ def create_source(
     db: Annotated[Session, Depends(get_db_session)],
     cfg: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, str]:
-    if db.get(Project, project_id) is None:
+    proj = db.get(Project, project_id)
+    if proj is None:
         raise _api_error(404, "PROJECT_NOT_FOUND", "프로젝트를 찾을 수 없습니다.")
+    if not resolve_project_consent(proj).allows_store_masked_excerpts:
+        raise _api_error(
+            422,
+            "CONSENT_REQUIRED",
+            "대화 로그를 저장하려면 마스킹 발췌 저장 동의"
+            "(consent_to_store_masked_excerpts)가 필요합니다.",
+        )
+    token_use: PreviewTokenUse | None = None
+    if body.mode == "confirm" or body.preview_token is not None:
+        token_use, token_err = verify_local_preview_token(
+            db,
+            cfg,
+            project_id=project_id,
+            content=body.raw_jsonl,
+            log_format=SOURCE_KIND_CLAUDE_CODE_JSONL,
+            redact_terms=body.redact_terms,
+            preview_token=body.preview_token,
+        )
+        if token_err is not None or token_use is None:
+            err = token_err or {
+                "error": "PREVIEW_REQUIRED",
+                "message": "미리보기 확인이 필요합니다.",
+            }
+            raise _api_error(422, err["error"], err["message"])
     # T01-23 / ADR-017: enforce API_SPEC input limits server-side (frontend checks are UX only).
     max_bytes = cfg.max_log_file_mb * 1024 * 1024
     if len(body.raw_jsonl.encode("utf-8")) > max_bytes:
@@ -237,8 +445,15 @@ def create_source(
 
     findings: list[dict[str, Any]] = []
     for msg in parsed.messages:
-        for f in scan_sensitive_findings(msg.text, locator=msg.locator):
+        redacted_text = (
+            apply_inline_redaction(msg.text, body.redact_terms) if body.redact_terms else msg.text
+        )
+        for f in scan_sensitive_findings(redacted_text, locator=msg.locator):
             findings.append(f.model_dump(mode="json"))
+
+    if token_use is not None:
+        db.execute(delete(PreviewTokenUse).where(PreviewTokenUse.expires_at < datetime.now(UTC)))
+        db.add(token_use)
 
     source = Source(
         id=uuid.uuid4().hex[:16],
@@ -261,19 +476,32 @@ def create_source(
         or 0
     )
     for offset, msg in enumerate(parsed.messages, start=1):
+        redacted_text = (
+            apply_inline_redaction(msg.text, body.redact_terms) if body.redact_terms else msg.text
+        )
         db.add(
             Evidence(
                 id=uuid.uuid4().hex[:16],
                 project_id=project_id,
                 source_id=source.id,
                 locator=msg.locator,
-                safe_excerpt=mask_sensitive_text(msg.text)[:400],
+                safe_excerpt=mask_sensitive_text(
+                    stored_excerpt_source_text(redacted_text, msg.tool_names)
+                )[:400],
                 seq=next_seq + offset,
                 speaker_role=normalize_speaker_role(msg.role),
                 tool_names_json=list(msg.tool_names),
             )
         )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise _api_error(
+            422,
+            "PREVIEW_TOKEN_REUSED",
+            "이미 사용된 미리보기 토큰입니다. 다시 미리보기를 실행하세요.",
+        ) from exc
     return {"source_id": source.id, "validation_status": source.validation_status}
 
 
@@ -326,10 +554,25 @@ def create_run(
     proj = db.get(Project, project_id)
     if proj is None:
         raise _api_error(404, "PROJECT_NOT_FOUND", "프로젝트를 찾을 수 없습니다.")
-    if proj.external_transfer_consent_at is None:
+    if not project_has_verified_log(db, project_id):
+        # P1: role attribution requires a verified conversation log; 0 job/LLM/quota side effects.
+        raise _api_error(
+            422,
+            "LOG_REQUIRED",
+            "역할 분석을 실행하려면 검증된 대화 로그가 필요합니다. "
+            "저장소만 등록된 프로젝트는 구조 Q&A만 가능합니다.",
+        )
+    consent = resolve_project_consent(proj)
+    if not consent.allows_third_party_llm:
         # Fail closed before any run row or LLM client exists (G-05, P1-7).
         raise _api_error(
             422, "OUTBOUND_BLOCKED", "외부 전송 동의가 기록되지 않은 프로젝트는 조사할 수 없습니다."
+        )
+    if cfg.llm_provider != "mock" and not is_third_party_llm_active(cfg):
+        raise _api_error(
+            422,
+            "OUTBOUND_BLOCKED",
+            "제3자 LLM 실행 조건(provider·API 키)이 충족되지 않았습니다.",
         )
 
     counts = count_project_evidence_analysis(db, project_id)
@@ -343,6 +586,16 @@ def create_run(
             **counts,
         }
     masked_excerpt = windows[0].excerpt if windows else body.goal
+    try:
+        for candidate in ([w.excerpt for w in windows] if windows else [masked_excerpt]):
+            prepare_outbound_excerpt(
+                candidate,
+                is_real_project_data=True,
+                external_transfer_consent=consent.allows_third_party_llm,
+                redaction_file=cfg.redaction_file,
+            )
+    except SensitiveDataBlockedError as exc:
+        raise _api_error(422, "OUTBOUND_BLOCKED", f"외부 전송 관문에서 차단됨: {exc}") from exc
 
     budget = ExecutionBudget(
         max_iterations=cfg.max_iterations,
@@ -378,7 +631,7 @@ def create_run(
     llm_ctx = LLMProjectContext(
         # Local projects hold user data: the outbound guard must enforce consent (G-05).
         is_real_project_data=True,
-        external_transfer_consent=proj.external_transfer_consent_at is not None,
+        external_transfer_consent=consent.allows_third_party_llm,
         redaction_file=cfg.redaction_file,
     )
     llm_client = build_llm_client(cfg, llm_ctx)
@@ -413,12 +666,27 @@ def create_run(
 
     # TC-05a/05b (ADR-018): events + verified evidence links, derived decisions and the
     # goal claim are persisted by the same function the demo seed builder uses.
-    persist_investigation_outcome(
+    # TC-55: same shared event validation and TC-33 repo cross-check as the contest paths
+    # (repo_root is None for a missing repository or an all-zero baseline -> log-only judgment).
+    repo_root, allowed_scope = resolve_crosscheck_repo_context(db, cfg, proj)
+    outcome = persist_investigation_outcome(
         db,
         project_id=proj.id,
         baseline_commit=proj.baseline_commit,
         goal=body.goal,
         result=result,
+        repo_root=repo_root,
+        allowed_scope=allowed_scope,
+        summary_max_chars=cfg.builder_event_summary_max_chars,
+        crosscheck_commit_range=cfg.crosscheck_commit_range,
+    )
+    run_row.counters = {
+        **run_row.counters,
+        "rejected_event_count": outcome["rejected_event_count"],
+        "rejected_reasons": outcome["rejected_reasons"],
+    }
+    run_row.state, run_row.termination_reason = run_state_after_persist(
+        run_row.state, run_row.termination_reason, outcome["verification_status"]
     )
     db.commit()
 
@@ -582,3 +850,113 @@ def get_evidence_detail(
         "version": src.version if src else "unknown",
         "safe_excerpt": ev.safe_excerpt or "",
     }
+
+
+class CreateLearningSessionRequest(BaseModel):
+    mode: str = "learning"
+    goal: str = ""
+    level: str | None = None
+
+
+class SubmitLearningAnswerRequest(BaseModel):
+    question_id: str = Field(min_length=1, max_length=64)
+    answer: str = ""
+    action: str = "answer"
+    idempotency_key: str | None = Field(default=None, max_length=128)
+    expected_attempt_version: int | None = Field(default=None, ge=0)
+
+
+@router.post("/projects/{project_id}/learning-sessions", status_code=201)
+def create_learning_session(
+    project_id: str,
+    body: CreateLearningSessionRequest,
+    db: Annotated[Session, Depends(get_db_session)],
+    cfg: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, Any]:
+    try:
+        return create_learning_session_service(
+            db,
+            cfg,
+            project_id=project_id,
+            mode=body.mode,
+            goal=body.goal,
+            level=body.level,
+        )
+    except LearningNotFoundError as exc:
+        raise _api_error(404, exc.code, exc.message) from exc
+    except (InsufficientGroundingError, LearningValidationError) as exc:
+        raise _api_error(422, "INSUFFICIENT_GROUNDING", str(exc)) from exc
+
+
+@router.post("/projects/{project_id}/learning-sessions/{session_id}/answers")
+def submit_learning_answer(
+    project_id: str,
+    session_id: str,
+    body: SubmitLearningAnswerRequest,
+    db: Annotated[Session, Depends(get_db_session)],
+    cfg: Annotated[Settings, Depends(get_settings)],
+    idempotency_header: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> dict[str, Any]:
+    idem_key = body.idempotency_key or idempotency_header
+    try:
+        return submit_learning_answer_service(
+            db,
+            cfg,
+            project_id=project_id,
+            session_id=session_id,
+            question_id=body.question_id,
+            answer=body.answer,
+            action=body.action,
+            idempotency_key=idem_key,
+            expected_attempt_version=body.expected_attempt_version,
+        )
+    except LearningNotFoundError as exc:
+        raise _api_error(404, exc.code, exc.message) from exc
+    except AnswerTooLargeError as exc:
+        raise _api_error(413, "ANSWER_TOO_LARGE", str(exc)) from exc
+    except LearningValidationError as exc:
+        raise _api_error(422, "INVALID_REQUEST", str(exc)) from exc
+    except BaselineMismatchError as exc:
+        raise _api_error(409, "BASELINE_MISMATCH", str(exc)) from exc
+    except IdempotencyConflictError as exc:
+        raise _api_error(409, "IDEMPOTENCY_CONFLICT", str(exc)) from exc
+    except SessionClosedError as exc:
+        raise _api_error(409, "SESSION_CLOSED", str(exc)) from exc
+    except QuestionNotCurrentError as exc:
+        raise _api_error(409, "QUESTION_NOT_CURRENT", str(exc)) from exc
+    except LearningLLMFailureError as exc:
+        raise _api_error(503, exc.code, exc.message) from exc
+
+
+@router.get("/projects/{project_id}/learning-sessions/{session_id}")
+def get_learning_session(
+    project_id: str,
+    session_id: str,
+    db: Annotated[Session, Depends(get_db_session)],
+    history_limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> dict[str, Any]:
+    try:
+        return get_learning_session_service(
+            db,
+            project_id=project_id,
+            session_id=session_id,
+            history_limit=history_limit,
+        )
+    except LearningNotFoundError as exc:
+        raise _api_error(404, exc.code, exc.message) from exc
+
+
+@router.delete("/projects/{project_id}/learning-sessions/{session_id}")
+def delete_learning_session(
+    project_id: str,
+    session_id: str,
+    db: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, bool]:
+    deleted = delete_learning_session_service(
+        db,
+        project_id=project_id,
+        session_id=session_id,
+    )
+    if not deleted:
+        raise _api_error(404, "LEARNING_SESSION_NOT_FOUND", "학습 세션을 찾을 수 없습니다.")
+    return {"deleted": True}

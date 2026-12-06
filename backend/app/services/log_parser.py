@@ -17,12 +17,51 @@ class LogParseError(ValueError):
     """Raised when a JSONL log line cannot be parsed or lacks required structure."""
 
 
+SPEAKER_ROLES: frozenset[str] = frozenset({"user", "assistant", "tool", "unknown"})
+
+# TC-48: server-generated marker stored as safe_excerpt for messages whose body is empty but
+# that carry tool calls. It is NOT original log text; quotes may cite it verbatim.
+TOOL_CALL_MARKER_PREFIX = "[도구 호출: "
+STORED_EXCERPT_MAX_CHARS = 400
+
+
 def normalize_speaker_role(role: str | None) -> str:
-    """Normalize parsed log speaker role to user | assistant | unknown (TC-34)."""
+    """Normalize parsed log speaker role to user | assistant | tool | unknown (TC-34, TC-47).
+
+    `tool` marks user-typed records whose content is only `tool_result` blocks (tool output
+    returned to the model), so they are not attributed to the human user.
+    """
     normalized = (role or "").strip().lower()
-    if normalized in {"user", "assistant"}:
+    if normalized in SPEAKER_ROLES:
         return normalized
     return "unknown"
+
+
+def build_tool_call_marker(tool_names: list[str]) -> str:
+    """Return the server-generated marker `[도구 호출: A, B]` (TC-48), or "" without tools."""
+    names = [n for n in dict.fromkeys(t.strip() for t in tool_names) if n]
+    if not names:
+        return ""
+    return f"{TOOL_CALL_MARKER_PREFIX}{', '.join(names)}]"
+
+
+def stored_excerpt_source_text(text: str, tool_names: list[str]) -> str:
+    """Text to mask and store as Evidence.safe_excerpt (TC-48).
+
+    A message with an empty body and tool calls stores the tool-call marker instead of an
+    empty string so it can join a log window and be quoted. Messages with neither body nor
+    tools (e.g. thinking-only) stay empty and are counted as not analyzable.
+    """
+    if (text or "").strip():
+        return text
+    return build_tool_call_marker(tool_names)
+
+
+def _is_tool_result_only(content: Any) -> bool:
+    """True if content is a non-empty list made only of `tool_result` blocks (TC-47)."""
+    if not isinstance(content, list) or not content:
+        return False
+    return all(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
 
 
 class ParsedLogMessage(BaseModel):
@@ -97,8 +136,16 @@ def parse_claude_code_jsonl(
         if isinstance(sid, str) and sid.strip():
             session_id = sid.strip()
 
+        rec_type = rec.get("type")
+        if isinstance(rec_type, str) and rec_type not in {"user", "assistant"}:
+            if isinstance(rec.get("message"), dict):
+                # Internal records that embed a `message` (e.g. `api-request-blob`: request
+                # payload copies, incl. `role: system`) are not conversation turns.
+                skipped_metadata_count += 1
+                skipped_by_type[rec_type] = skipped_by_type.get(rec_type, 0) + 1
+                continue
+
         if not isinstance(rec.get("message"), dict):
-            rec_type = rec.get("type")
             if isinstance(rec_type, str) and rec_type not in {"user", "assistant"}:
                 skipped_metadata_count += 1
                 if rec_type == "attachment":
@@ -113,6 +160,8 @@ def parse_claude_code_jsonl(
 
         msg_obj = rec["message"]
         role = str(msg_obj.get("role") or rec.get("type") or "unknown")
+        if role.strip().lower() == "user" and _is_tool_result_only(msg_obj.get("content")):
+            role = "tool"
         msg_id = str(rec.get("uuid") or f"line-{line_no}")
         ts = rec.get("timestamp") if isinstance(rec.get("timestamp"), str) else None
         text, tool_names = _extract_content_and_tools(msg_obj.get("content", ""))
@@ -173,4 +222,23 @@ def parse_plain_text_log(
         format_version=format_version,
         session_id=source_external_id,
         messages=messages,
+    )
+
+
+def parse_log_content(
+    raw_text: str,
+    *,
+    log_format: str,
+    source_external_id: str = "session-1",
+) -> tuple[ParsedSessionLog, str]:
+    """Shared parser entrypoint for claude_code_jsonl and plain_text logs."""
+    fmt = log_format.strip()
+    if fmt == "claude_code_jsonl":
+        return parse_claude_code_jsonl(raw_text), SOURCE_KIND_CLAUDE_CODE_JSONL
+    if fmt == "plain_text":
+        return parse_plain_text_log(
+            raw_text, source_external_id=source_external_id
+        ), SOURCE_KIND_PLAIN_TEXT_LOG
+    raise LogParseError(
+        "Unsupported log format; only claude_code_jsonl or plain_text is allowed."
     )

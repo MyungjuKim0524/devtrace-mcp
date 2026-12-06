@@ -35,6 +35,13 @@ def apply_redaction_words(text: str, words: list[str]) -> str:
     return result
 
 
+def estimate_tokens(text: str) -> int:
+    """Deterministic zero-dependency token estimate (roughly 4 chars/token)."""
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
 def prepare_outbound_excerpt(
     raw_text: str,
     *,
@@ -42,23 +49,28 @@ def prepare_outbound_excerpt(
     external_transfer_consent: bool = False,
     redaction_file: Path | None = None,
     max_chars: int = 4000,
+    max_tokens: int | None = None,
 ) -> str:
-    """Enforce consent + (a) masking + (b) redaction words + (c) minimal excerpt + (d) re-check."""
+    """Enforce consent -> redaction words -> masking -> char/token budget -> re-mask -> detect."""
     if is_real_project_data and not external_transfer_consent:
         raise SensitiveDataBlockedError(
             "External transfer consent (G-05) is required for real data."
         )
 
-    masked = mask_sensitive_text(raw_text)
-    words = load_redaction_words(redaction_file)
-    masked = apply_redaction_words(masked, words)
-    # Re-apply masking after custom redaction words in case replacement joined patterns.
-    masked = mask_sensitive_text(masked)
-
-    if max_chars <= 0:
+    if max_chars <= 0 or (max_tokens is not None and max_tokens <= 0):
         raise SensitiveDataBlockedError("Invalid minimal excerpt limit.")
-    truncated = mask_sensitive_text(masked[:max_chars])
 
-    if detect_sensitive_types(truncated):
+    words = load_redaction_words(redaction_file)
+    redacted = apply_redaction_words(raw_text, words)
+    masked = mask_sensitive_text(redacted)
+
+    budgeted = masked[:max_chars]
+    if max_tokens is not None and estimate_tokens(budgeted) > max_tokens:
+        budgeted = budgeted[: max_tokens * 4]
+        while budgeted and estimate_tokens(budgeted) > max_tokens:
+            budgeted = budgeted[:-1]
+
+    re_masked = mask_sensitive_text(budgeted)
+    if detect_sensitive_types(re_masked):
         raise SensitiveDataBlockedError("Unmasked sensitive patterns remain after masking.")
-    return truncated
+    return re_masked

@@ -16,11 +16,20 @@ from app.agent.event_extractor import (
 )
 from app.agent.harness import BudgetTracker, ExecutionBudget, RunState, transition_state
 from app.agent.semantic_verifier import SemanticVerificationOutput, verify_claim_semantics
+from app.domain.source_kinds import (
+    SOURCE_GROUP_CONVERSATION_LOG,
+    SOURCE_GROUP_GIT_CODE,
+    SOURCE_GROUP_REPO_DOCUMENT,
+)
 from app.interfaces.llm import LLMClient
 from app.interfaces.tool import ToolCallResult
 from app.interfaces.trace import TraceBudgetSnapshot, TraceEvent, TraceSink
 from app.services.llm_factory import DailyQuotaExhaustedError, GeminiResponseError
-from app.services.llm_guard import SensitiveDataBlockedError
+from app.services.llm_guard import (
+    SensitiveDataBlockedError,
+    estimate_tokens,
+    prepare_outbound_excerpt,
+)
 from app.services.run_persistence import ExcerptWindow
 from app.tools.registry import ToolRegistry
 from app.tools.scope_guard import ToolScopeContext
@@ -45,6 +54,27 @@ class InvestigationResult(BaseModel):
     skipped_reason: str | None = None
     analysis_status_label: str = "전체 분석 완료"
     succeeded_evidence_ids: list[str] = Field(default_factory=list)
+    # TC-55: persistence re-judges the summary claim from stored events; keep the conflict flag.
+    has_conflict: bool = False
+
+
+def cited_source_groups(events: list[ExtractedEvent], *, has_code_evidence: bool) -> set[str]:
+    """TC-28 source groups of locators cited by extracted events (TC-49).
+
+    `log:` locators are conversation log; `doc:`/`instr:` are repository documents; any other
+    (code) locator counts as git code only when a code tool actually succeeded in this run.
+    The persisted claim is re-checked against its linked evidence afterwards.
+    """
+    groups: set[str] = set()
+    for ev in events:
+        for loc in ev.evidence_locators:
+            if loc.startswith("log:"):
+                groups.add(SOURCE_GROUP_CONVERSATION_LOG)
+            elif loc.startswith(("doc:", "instr:")):
+                groups.add(SOURCE_GROUP_REPO_DOCUMENT)
+            elif has_code_evidence and loc and loc != "unlinked":
+                groups.add(SOURCE_GROUP_GIT_CODE)
+    return groups
 
 
 def run_investigation(
@@ -189,6 +219,42 @@ def run_investigation(
             )
             break
 
+        # Preflight outbound guard BEFORE consuming any quota or calling the LLM.
+        llm_ctx = getattr(llm_client, "_context", None)
+        try:
+            safe_win_excerpt = prepare_outbound_excerpt(
+                win.excerpt,
+                is_real_project_data=bool(getattr(llm_ctx, "is_real_project_data", False)),
+                external_transfer_consent=bool(getattr(llm_ctx, "external_transfer_consent", True)),
+                redaction_file=getattr(llm_ctx, "redaction_file", None),
+                max_chars=int(getattr(llm_ctx, "max_excerpt_chars", 4000)),
+                max_tokens=getattr(llm_ctx, "max_excerpt_tokens", None),
+            )
+        except SensitiveDataBlockedError:
+            trace_sink.emit(
+                TraceEvent(
+                    trace_id=run_id,
+                    span_id=f"sp-{uuid.uuid4().hex[:8]}",
+                    project_id=ctx.project_id,
+                    step="llm_call",
+                    result_status="blocked",
+                    budget=_snapshot(),
+                    safe_args={
+                        "window_index": idx,
+                        "chars": len(win.excerpt),
+                        "estimated_tokens": estimate_tokens(win.excerpt),
+                    },
+                    error_code="OUTBOUND_BLOCKED",
+                )
+            )
+            raise
+
+        win_metrics = {
+            "window_index": idx,
+            "chars": len(safe_win_excerpt),
+            "estimated_tokens": estimate_tokens(safe_win_excerpt),
+        }
+
         if before_extraction_call is not None:
             quota_reason = before_extraction_call()
             if quota_reason is not None:
@@ -203,6 +269,7 @@ def run_investigation(
                         step="llm_call",
                         result_status="budget_stop",
                         budget=_snapshot(),
+                        safe_args=win_metrics,
                         error_code="DAILY_LIMIT_EXCEEDED",
                     )
                 )
@@ -210,10 +277,21 @@ def run_investigation(
 
         tracker.iterations += 1
         try:
-            extracted = extract_events_structured(llm_client, masked_excerpt=win.excerpt)
+            extracted = extract_events_structured(llm_client, masked_excerpt=safe_win_excerpt)
             merged_events.extend(extracted.events)
             succeeded_evidence_ids.extend(win.evidence_ids)
             analyzed_windows += 1
+            trace_sink.emit(
+                TraceEvent(
+                    trace_id=run_id,
+                    span_id=f"sp-{uuid.uuid4().hex[:8]}",
+                    project_id=ctx.project_id,
+                    step="llm_call",
+                    result_status="success",
+                    budget=_snapshot(),
+                    safe_args=win_metrics,
+                )
+            )
         except DailyQuotaExhaustedError:
             skipped_windows = total_windows - idx
             skipped_messages = sum(w.message_count for w in windows[idx:])
@@ -282,6 +360,7 @@ def run_investigation(
     verification = verify_claim_semantics(
         events=merged_events,
         has_code_or_test_evidence=has_code_evidence,
+        source_groups=cited_source_groups(merged_events, has_code_evidence=has_code_evidence),
         has_conflict=has_conflict,
     )
 
@@ -325,4 +404,5 @@ def run_investigation(
         skipped_reason=skipped_reason,
         analysis_status_label=analysis_status_label,
         succeeded_evidence_ids=succeeded_evidence_ids,
+        has_conflict=has_conflict,
     )

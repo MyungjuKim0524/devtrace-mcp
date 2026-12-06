@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-import shutil
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +16,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
+from app.core.fs import remove_tree
 from app.db.models import (
     Claim,
     ClaimEvidence,
@@ -26,6 +26,7 @@ from app.db.models import (
     RegistrationJob,
     Source,
 )
+from app.domain.capabilities import compute_project_capabilities, project_has_verified_log
 from app.domain.source_kinds import (
     SOURCE_KIND_GIT_COMMIT,
     SOURCE_KIND_REPO_DOCUMENT,
@@ -65,6 +66,7 @@ _JOB_LOCK = threading.Lock()
 _logger = logging.getLogger(__name__)
 _REGISTER_LOCK = threading.Lock()
 _PATH_B_DIR_RE = re.compile(r"^pub-[0-9a-f]{12}$")
+_NULL_COMMIT = "0" * 40
 
 
 def _is_safe_path_b_clone_dir(repos_dir_resolved: Path, candidate: Path) -> bool:
@@ -116,7 +118,7 @@ def _prune_path_b_clones(
             retained_seen += 1
             if retained_seen > settings.path_b_max_retained_clones:
                 try:
-                    shutil.rmtree(candidate)
+                    remove_tree(candidate)
                     deleted += 1
                 except OSError:
                     errors += 1
@@ -127,7 +129,7 @@ def _prune_path_b_clones(
             if not _is_safe_path_b_clone_dir(repos_dir_resolved, entry):
                 continue
             try:
-                shutil.rmtree(entry)
+                remove_tree(entry)
                 deleted += 1
             except OSError:
                 errors += 1
@@ -468,8 +470,14 @@ def process_registration_job(
             repository_url=repository_url,
             project_name=project_name,
         )
-    except Exception:  # noqa: BLE001 - last-resort guard for a background worker
-        _logger.exception("Path B registration job failed unexpectedly.")
+    except Exception as exc:  # noqa: BLE001 - last-resort guard for a background worker
+        # Class name only: tracebacks/messages can carry SQL bound parameters (user-supplied
+        # names, URLs) or server paths into hosting logs.
+        _logger.warning(
+            "Path B registration job failed unexpectedly (%s): job_id=%s",
+            type(exc).__name__,
+            job_id,
+        )
         _mark_job_rejected_or_failed(
             session_factory,
             job_id,
@@ -523,7 +531,7 @@ def _run_registration_job(
             commit_count_raw = run_git(target_dir, "rev-list", ["--count", "HEAD"]).strip()
             commit_count = int(commit_count_raw)
             if commit_count > settings.path_b_max_commits:
-                shutil.rmtree(target_dir, ignore_errors=True)
+                remove_tree(target_dir, ignore_errors=True)
                 _mark_job_rejected_or_failed(
                     session_factory,
                     job_id,
@@ -545,7 +553,7 @@ def _run_registration_job(
                 doc_excerpt_max_chars=settings.repo_doc_excerpt_max_chars,
             )
         except (GitRunnerError, ValueError) as exc:
-            shutil.rmtree(target_dir, ignore_errors=True)
+            remove_tree(target_dir, ignore_errors=True)
             _mark_job_rejected_or_failed(
                 session_factory,
                 job_id,
@@ -645,6 +653,7 @@ def _run_registration_job(
                 project_id=project_id,
                 statement="공개 저장소 Git 이력 기반 구조 및 문서가 관측되었습니다.",
                 verification_status="DIRECT_OBSERVED" if ev_ids else "UNDETERMINED",
+                claim_kind="summary",
                 uncertainty_reason=(
                     None if ev_ids else "관측된 커밋 근거가 없습니다."
                 ),
@@ -669,6 +678,7 @@ def _run_registration_job(
                     ),
                     verification_status="UNDETERMINED",
                     uncertainty_reason=analysis["actor_attribution_reason"],
+                    claim_kind="summary",
                 )
             )
 
@@ -865,6 +875,47 @@ def register_public_repo_service(
     )
 
 
+def attach_completed_repo_link(db: Session, settings: Settings, project: Project) -> bool:
+    """Attach a finished Path B clone to a private project created while it was still cloning.
+
+    `create_private_project` returns `repo_link_status=PENDING` instead of blocking past the
+    builder's 30 s tool limit. The private project then keeps the all-zero baseline until the
+    clone completes; the first repository use after that pins the clone's baseline commit and
+    allowed scope here. Returns True when the project was updated.
+    """
+    if project.source_type != "private_log" or project.visibility != "private":
+        return False
+    if project.baseline_commit and project.baseline_commit != _NULL_COMMIT:
+        return False
+    repo_key = _normalize_github_repo_key(project.repository_ref or "")
+    if repo_key is None:
+        return False
+    repos_dir = settings.repos_dir
+    if not repos_dir.exists() or repos_dir.is_symlink() or not repos_dir.is_dir():
+        return False
+    repos_resolved = repos_dir.resolve()
+    jobs = db.scalars(
+        select(RegistrationJob)
+        .where(RegistrationJob.status == "COMPLETED", RegistrationJob.project_id.is_not(None))
+        .order_by(RegistrationJob.updated_at.desc(), RegistrationJob.created_at.desc())
+    ).all()
+    for job in jobs:
+        if _normalize_github_repo_key(job.repository_url) != repo_key:
+            continue
+        if job.project_id is None or not _PATH_B_DIR_RE.fullmatch(job.project_id):
+            continue
+        if not _is_safe_path_b_clone_dir(repos_resolved, repos_resolved / job.project_id):
+            continue
+        pub = db.get(Project, job.project_id)
+        if pub is None or not pub.baseline_commit:
+            continue
+        project.baseline_commit = pub.baseline_commit
+        project.allowed_scope = list(pub.allowed_scope or [])
+        db.commit()
+        return True
+    return False
+
+
 def resolve_private_project_repo_context(
     db: Session,
     settings: Settings,
@@ -933,4 +984,12 @@ def get_registration_status_service(
         "created_at": job.created_at.isoformat(),
         "updated_at": job.updated_at.isoformat(),
     }
+    if job.status == "COMPLETED" and job.project_id:
+        proj = db.get(Project, job.project_id)
+        if proj is not None:
+            capabilities, missing_inputs = compute_project_capabilities(
+                proj, has_verified_log=project_has_verified_log(db, proj.id)
+            )
+            payload["available_capabilities"] = capabilities
+            payload["missing_inputs"] = missing_inputs
     return cap_tool_response(payload, max_chars=settings.mcp_max_response_chars)

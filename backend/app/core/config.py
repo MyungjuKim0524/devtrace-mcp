@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import logging
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -13,6 +14,12 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Repository root: <repo>/backend/app/core/config.py -> parents[3]
 REPO_ROOT = Path(__file__).resolve().parents[3]
+
+_config_logger = logging.getLogger("devtrace.config")
+
+# Builder platform: a tool result is cut to its first 6,000 characters (2026-12-05 answer).
+BUILDER_TOOL_RESULT_MAX_CHARS = 6000
+BUILDER_SAFE_RESPONSE_CHARS = 5500
 
 _PLACEHOLDER_SECRETS = frozenset(
     {
@@ -66,6 +73,8 @@ class Settings(BaseSettings):
         env_file=str(REPO_ROOT / ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
+        # Validation errors must never echo secrets (API keys) from the input.
+        hide_input_in_errors=True,
     )
 
     env: Literal["development", "test"] = "development"
@@ -87,15 +96,22 @@ class Settings(BaseSettings):
     mcp_api_key_header: str = Field(default="X-API-Key")
     mcp_rate_limit_per_minute: int = Field(default=60, ge=1, le=10000)
     mcp_max_request_bytes: int = Field(default=65536, ge=256, le=10485760)
-    mcp_max_response_chars: int = Field(default=16000, ge=500, le=200000)
+    # Builder platform delivers only the first 6,000 characters of a tool result (2026-12-05
+    # answer). 5,500 leaves margin; measured on the indent=2 JSON FastMCP actually sends.
+    mcp_max_response_chars: int = Field(default=5500, ge=500, le=200000)
     mcp_default_page_size: int = Field(default=20, ge=1, le=100)
     mcp_max_page_size: int = Field(default=50, ge=1, le=200)
     path_b_daily_limit: int = Field(default=10, ge=1, le=1000)
     path_b_max_commits: int = Field(default=200, ge=1, le=10000)
     path_b_max_size_mb: int = Field(default=50, ge=1, le=500)
     path_b_timeout_seconds: int = Field(default=45, ge=5, le=300)
+    # Builder re-calls a tool after 30 s, so create_private_project waits at most this long for
+    # a linked clone and otherwise returns PENDING (attached later on first repo use).
+    private_repo_link_wait_seconds: int = Field(default=20, ge=0, le=25)
     path_b_reuse_hours: int = Field(default=24, ge=1, le=168)
     path_b_max_retained_clones: int = Field(default=20, ge=1, le=200)
+    repo_read_daily_limit: int = Field(default=200, ge=1, le=5000)
+    repo_read_max_file_bytes: int = Field(default=1048576, ge=1024, le=10485760)
     private_log_max_chunk_chars: int = Field(default=40000, ge=1000, le=60000)
     private_log_max_chunks: int = Field(default=20, ge=1, le=100)
     private_log_max_messages: int = Field(default=2000, ge=1, le=20000)
@@ -103,6 +119,11 @@ class Settings(BaseSettings):
     private_cleanup_interval_seconds: int = Field(default=300, ge=1, le=86400)
     private_project_daily_limit: int = Field(default=30, ge=1, le=1000)
     private_redact_terms_max: int = Field(default=50, ge=0, le=200)
+    preview_token_secret: str = Field(default="", repr=False)
+    preview_token_ttl_seconds: int = Field(default=600, ge=30, le=3600)
+    preview_max_messages: int = Field(default=10, ge=1, le=50)
+    preview_max_chars: int = Field(default=1800, ge=200, le=5000)
+    builder_retention_days: int = Field(default=30, ge=1, le=365)
     contest_llm_enabled: bool = Field(
         default=False,
         description="Enable server LLM for contest private log investigation (ADR-020 / TC-24)",
@@ -113,6 +134,15 @@ class Settings(BaseSettings):
     builder_window_max_attempts: int = Field(default=3, ge=1, le=20)
     builder_max_events_per_window: int = Field(default=20, ge=1, le=100)
     builder_event_summary_max_chars: int = Field(default=300, ge=50, le=1000)
+    crosscheck_commit_range: int = Field(
+        default=20,
+        ge=1,
+        le=100,
+        description=(
+            "TC-56: recent commits (up to the baseline) searched by the repo cross-check for "
+            "path changes and commit SHAs; get_commit_history caps one call at 50"
+        ),
+    )
     quote_min_chars: int = Field(default=8, ge=4, le=100)
     quote_max_chars: int = Field(default=400, ge=50, le=2000)
     quote_max_count: int = Field(default=10, ge=1, le=50)
@@ -141,6 +171,15 @@ class Settings(BaseSettings):
     max_tool_calls: int = Field(default=15, ge=1, le=100)
     max_wall_time_seconds: int = Field(default=120, ge=5, le=600)
     max_tool_retries: int = Field(default=2, ge=0, le=5)
+
+    # P3 Socratic learning session budgets, context caps, and retention
+    learning_max_questions: int = Field(default=10, ge=1, le=50)
+    learning_max_attempts_per_question: int = Field(default=3, ge=1, le=10)
+    learning_max_llm_calls_per_session: int = Field(default=5, ge=0, le=50)
+    learning_context_max_chars: int = Field(default=4000, ge=500, le=16000)
+    learning_context_max_tokens: int = Field(default=1000, ge=100, le=4000)
+    learning_answer_max_chars: int = Field(default=4000, ge=100, le=16000)
+    learning_session_retention_hours: int = Field(default=168, ge=1, le=720)
 
     @field_validator("host")
     @classmethod
@@ -173,6 +212,16 @@ class Settings(BaseSettings):
     def validate_profile_requirements(self) -> Settings:
         """Enforce required auth keys per profile and forbid key reuse across profiles."""
         if self.profile == "contest":
+            if self.mcp_max_response_chars > BUILDER_TOOL_RESULT_MAX_CHARS:
+                # A deployed env var left at the old 16000 would let responses arrive truncated
+                # mid-JSON. Clamp instead of failing startup so a redeploy cannot take the
+                # service down; the clamp is logged once.
+                _config_logger.warning(
+                    "DEVTRACE_MCP_MAX_RESPONSE_CHARS=%d exceeds the builder limit; using %d.",
+                    self.mcp_max_response_chars,
+                    BUILDER_SAFE_RESPONSE_CHARS,
+                )
+                self.mcp_max_response_chars = BUILDER_SAFE_RESPONSE_CHARS
             mcp_key = self.mcp_api_key.strip()
             # Public endpoint: same floor as the local key (16 chars, no template values).
             if (

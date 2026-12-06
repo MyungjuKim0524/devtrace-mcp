@@ -80,7 +80,7 @@ def validate_repo_registration(
     repository_ref: str,
     baseline_commit: str,
     allowed_scope: list[str],
-    external_transfer_consent: bool,
+    external_transfer_consent: bool = False,
     clone_target_dir: Path | None = None,
     clone_timeout_seconds: int = 60,
     max_clone_size_mb: int = 100,
@@ -95,8 +95,7 @@ def validate_repo_registration(
         raise RepoRegistrationError(
             "Contest profile only allows public GitHub remote_url registration (Path B)."
         )
-    if not external_transfer_consent:
-        raise RepoRegistrationError("External transfer consent is required.")
+    _ = external_transfer_consent  # Kept for caller compatibility; repo-only requires no consent.
 
     cleaned_scope = validate_allowed_scope(allowed_scope)
 

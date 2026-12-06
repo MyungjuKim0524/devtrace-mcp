@@ -22,6 +22,7 @@ from app.db.models import (
     Review,
     Source,
 )
+from app.domain.verification_status import normalize_verification_status
 from app.security.masking import mask_sensitive_text
 
 SEED_SCHEMA_VERSION = "demo_seed.v1"
@@ -61,6 +62,11 @@ def apply_human_review_to_seed(
     db.add(review)
 
     if action == "override" and new_status:
+        # TC-52: USER_STATED (legacy alias) is stored as the standard USER_STATEMENT label.
+        normalized, _alias = normalize_verification_status(new_status)
+        if normalized is None:
+            raise ValueError(f"Unsupported verification status: {new_status}")
+        new_status = normalized
         claim.verification_status = new_status
         claim.uncertainty_reason = masked_note if new_status == "UNDETERMINED" else None
     elif action == "defer":
@@ -132,6 +138,9 @@ def export_project_seed(
                 "locator": _mask(e.locator),
                 "safe_excerpt": _mask(e.safe_excerpt),
                 "content_hash": e.content_hash,
+                "seq": e.seq,
+                "speaker_role": e.speaker_role,
+                "tool_names": list(e.tool_names_json or []),
             }
             for e in evidences
         ],
@@ -142,6 +151,7 @@ def export_project_seed(
                 "action": ev.action,
                 "occurred_at": ev.occurred_at.isoformat() if ev.occurred_at else None,
                 "summary": _mask(ev.summary),
+                "source_origin": ev.source_origin,
             }
             for ev in events
         ],
@@ -183,6 +193,7 @@ def export_project_seed(
                 if c.uncertainty_reason
                 else None,
                 "decision_id": c.decision_id,
+                "claim_kind": c.claim_kind,
             }
             for c in claims
         ],
@@ -265,6 +276,9 @@ def load_demo_seed_into_db(db: Session, seed_path: Path) -> dict[str, int]:
                 content_hash=(
                     str(e["content_hash"]) if e.get("content_hash") is not None else None
                 ),
+                seq=int(e.get("seq", 0)),
+                speaker_role=str(e.get("speaker_role", "unknown")),
+                tool_names_json=list(e.get("tool_names") or []),
             )
         )
     db.flush()
@@ -281,6 +295,7 @@ def load_demo_seed_into_db(db: Session, seed_path: Path) -> dict[str, int]:
                 action=str(ev["action"]),
                 occurred_at=occurred,
                 summary=str(ev["summary"]),
+                source_origin=str(ev.get("source_origin", "server_llm")),
             )
         )
     db.flush()
@@ -327,9 +342,20 @@ def load_demo_seed_into_db(db: Session, seed_path: Path) -> dict[str, int]:
                 id=str(c["id"]),
                 project_id=project_id,
                 statement=str(c["statement"]),
-                verification_status=str(c["verification_status"]),
+                verification_status=(
+                    normalize_verification_status(str(c["verification_status"]))[0]
+                    or str(c["verification_status"])
+                ),
                 uncertainty_reason=c.get("uncertainty_reason"),
                 decision_id=c.get("decision_id"),
+                claim_kind=str(
+                    c.get("claim_kind")
+                    or (
+                        "decision"
+                        if c.get("decision_id") or str(c["statement"]).startswith("[결정]")
+                        else "summary"
+                    )
+                ),
             )
         )
     db.flush()

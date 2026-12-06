@@ -21,48 +21,46 @@ from app.db.models import (
     EventEvidence,
     Evidence,
     ExtractionWindow,
+    InvestigationJob,
 )
-from app.domain.source_kinds import GIT_CODE_KINDS
+from app.domain.capabilities import project_has_verified_log
+from app.domain.consent import resolve_project_consent
 from app.security.masking import mask_sensitive_text
 from app.services.contest_mcp_tools import resolve_accessible_project
-from app.services.contest_repo_b import resolve_private_project_repo_context
+from app.services.event_validation import validate_event_against_evidence
 from app.services.evidence_verifier import resolve_verified_claim_evidence
 from app.services.quote_grounding import check_quote_in_excerpt
+from app.services.repo_context import resolve_crosscheck_repo_context
 from app.services.run_persistence import (
     build_unanalyzed_locator_windows,
+    claim_source_groups,
+    collect_event_link_facts,
     compute_has_code_or_tool_evidence,
     count_project_evidence_analysis,
     generate_decision_claims,
+    reconcile_status_with_linked_groups,
     rederive_project_decisions,
 )
-from app.tools.contest_mcp_common import cap_tool_response, paginate_items
+from app.services.window_delivery import WINDOW_DELIVERY
+from app.tools.contest_mcp_common import cap_tool_response, encode_cursor, paginate_items
 
 RUBRIC_VERSION = "extract_events.v1"
-_VALID_ACTORS = {"HUMAN_INTERFACE", "AI", "OTHER", "UNKNOWN"}
-_VALID_ACTIONS = {
-    "REQUEST",
-    "CONSTRAIN",
-    "PROPOSE",
-    "COMPARE",
-    "CHALLENGE",
-    "DECIDE",
-    "APPROVE",
-    "REJECT",
-    "IMPLEMENT",
-    "VERIFY",
-    "REVISE",
-}
-_SPEAKER_TO_ACTOR = {
-    "user": "HUMAN_INTERFACE",
-    "assistant": "AI",
-    "unknown": "UNKNOWN",
-}
+# Actor/action/speaker rules live in app.services.event_validation (TC-55, shared by all paths).
+TOOL_CALL_MARKER_NOTE = (
+    "masked_text가 '[도구 호출: ...]' 형식인 항목은 본문 없이 도구 호출만 있는 메시지에 대해 "
+    "서버가 생성한 표식이며 원문이 아닙니다. "
+    "인용(quote)은 이 표식 문자열 그대로 사용할 수 있습니다."
+)
 
 _EXTRACTION_RUBRIC = (
     "각 사건은 창에 포함된 locator와 원문 인용(quote)을 반드시 포함해야 합니다. "
     "actor는 메시지 speaker_role과 일치해야 합니다(user->HUMAN_INTERFACE, "
-    "assistant->AI, unknown->UNKNOWN). action은 REQUEST, CONSTRAIN, PROPOSE, "
+    "assistant->AI, tool->AI, unknown->UNKNOWN). speaker_role=tool은 도구 실행 결과"
+    "(tool_result)이며 사람의 발화가 아니므로 action은 VERIFY만 허용합니다. "
+    "action은 REQUEST, CONSTRAIN, PROPOSE, "
     "COMPARE, CHALLENGE, DECIDE, APPROVE, REJECT, IMPLEMENT, VERIFY, REVISE 중 하나입니다. "
+    "'[도구 호출: ...]' 형식의 masked_text는 서버가 생성한 표식이며 원문이 아닙니다"
+    "(본문 없는 도구 호출 메시지). "
     "조사 목표·기존 주장·결정 정보는 블라인드 원칙(S5)으로 제공하지 않습니다."
 )
 
@@ -87,15 +85,62 @@ def _exhaust_capped_issued_windows(
         db.commit()
 
 
+_BOUND_WINDOW_STATUSES = ("SUBMITTED", "SUBMITTED_EMPTY", "EXHAUSTED", "ISSUED")
+
+
 def _excluded_window_evidence_ids(db: Session, *, project_id: str) -> set[str]:
-    """Return evidence IDs already bound to SUBMITTED, SUBMITTED_EMPTY, or EXHAUSTED windows."""
+    """Return evidence IDs already bound to any window (TC-50).
+
+    SUBMITTED, SUBMITTED_EMPTY and EXHAUSTED windows are done; ISSUED windows are still open
+    and must be finished (or exhausted) before their messages could be offered again. Excluding
+    ISSUED evidence prevents a new, overlapping window from being issued after more log chunks
+    are appended (review #4: same message extracted twice).
+    """
     rows = db.scalars(
         select(ExtractionWindow).where(
             ExtractionWindow.project_id == project_id,
-            ExtractionWindow.status.in_(["SUBMITTED", "SUBMITTED_EMPTY", "EXHAUSTED"]),
+            ExtractionWindow.status.in_(_BOUND_WINDOW_STATUSES),
         )
     ).all()
     return {eid for w in rows for eid in (w.evidence_ids_json or [])}
+
+
+def _issued_windows_oldest_first(db: Session, *, project_id: str) -> list[ExtractionWindow]:
+    return list(
+        db.scalars(
+            select(ExtractionWindow)
+            .where(
+                ExtractionWindow.project_id == project_id,
+                ExtractionWindow.status == "ISSUED",
+            )
+            .order_by(ExtractionWindow.issued_at.asc(), ExtractionWindow.id.asc())
+        ).all()
+    )
+
+
+def _submitted_locator_owner(
+    db: Session, *, project_id: str, exclude_window_id: str
+) -> set[str]:
+    """Evidence IDs already owned by another SUBMITTED window (TC-50 defense)."""
+    rows = db.scalars(
+        select(ExtractionWindow).where(
+            ExtractionWindow.project_id == project_id,
+            ExtractionWindow.status == "SUBMITTED",
+            ExtractionWindow.id != exclude_window_id,
+        )
+    ).all()
+    return {eid for w in rows for eid in (w.evidence_ids_json or [])}
+
+
+def _count_remaining_windows(db: Session, *, project_id: str) -> int:
+    """Open (ISSUED) windows plus windows that could still be issued from unbound messages."""
+    issued = _issued_windows_oldest_first(db, project_id=project_id)
+    fresh = build_unanalyzed_locator_windows(
+        db,
+        project_id=project_id,
+        exclude_evidence_ids=_excluded_window_evidence_ids(db, project_id=project_id),
+    )
+    return len(issued) + len(fresh)
 
 
 def _count_exhausted_windows_and_messages(
@@ -112,7 +157,122 @@ def _count_exhausted_windows_and_messages(
     return len(rows), len(ev_ids)
 
 
-    # Removed duplicate compute_has_code_or_tool_evidence (imported from run_persistence).
+def _ensure_finalize_job(
+    db: Session, *, project_id: str, run: AgentRun, summary: dict[str, Any]
+) -> str:
+    """Return the COMPLETED InvestigationJob id that wraps a builder finalize run.
+
+    The builder path does not go through the async job queue, but `get_investigation_status`
+    (and its TC-36 `include_trace`) is keyed by `job_id`. A completed job row bound to the
+    run makes the execution trace reachable without changing any tool's required arguments.
+    """
+    existing = db.scalar(
+        select(InvestigationJob)
+        .where(InvestigationJob.project_id == project_id, InvestigationJob.run_id == run.id)
+        .order_by(InvestigationJob.created_at.asc(), InvestigationJob.id.asc())
+        .limit(1)
+    )
+    if existing is not None:
+        return existing.id
+    now = datetime.now(UTC)
+    job_id = f"inv-{uuid.uuid4().hex[:12]}"
+    db.add(
+        InvestigationJob(
+            id=job_id,
+            project_id=project_id,
+            run_id=run.id,
+            status="COMPLETED",
+            goal=run.goal,
+            summary={"mode": "finalize_builder_extraction", **summary},
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    db.commit()
+    return job_id
+
+
+def _reused_finalize_response(
+    db: Session, settings: Settings, *, project_id: str, run: AgentRun
+) -> dict[str, Any]:
+    """Return the previous finalize result unchanged (TC-51 (1): idempotent re-call).
+
+    No new AgentRun or summary claim is created when no window was submitted since the last
+    finalize. Window/message counts are read live; run aggregates come from the stored run.
+    """
+    counters = dict(run.counters or {})
+    summary_claim = db.scalar(
+        select(Claim)
+        .where(
+            Claim.project_id == project_id,
+            Claim.created_run_id == run.id,
+            Claim.claim_kind == "summary",
+        )
+        .limit(1)
+    )
+    decision_claim_count = len(
+        db.scalars(
+            select(Claim.id).where(
+                Claim.project_id == project_id,
+                Claim.created_run_id == run.id,
+                Claim.claim_kind == "decision",
+            )
+        ).all()
+    )
+    exhausted_win_cnt, exhausted_msg_cnt = _count_exhausted_windows_and_messages(
+        db, project_id=project_id
+    )
+    ev_counts = count_project_evidence_analysis(db, project_id)
+    job_id = _ensure_finalize_job(
+        db,
+        project_id=project_id,
+        run=run,
+        summary={
+            "submitted_windows": int(counters.get("submitted_windows", 0)),
+            "event_count": int(counters.get("event_count", 0)),
+            "decision_count": int(counters.get("decision_count", 0)),
+            "decision_claim_count": int(
+                counters.get("decision_claim_count", decision_claim_count)
+            ),
+        },
+    )
+    return cap_tool_response(
+        {
+            "accepted": True,
+            "reused": True,
+            "job_id": job_id,
+            "reused_reason": (
+                "마지막 최종 판정 이후 새로 제출된 창이 없어 직전 실행 결과를 반환합니다."
+            ),
+            "mode": "finalize_builder_extraction",
+            "project_id": project_id,
+            "run_id": run.id,
+            "status": "COMPLETED",
+            "status_label": "완료",
+            "submitted_windows": int(counters.get("submitted_windows", 0)),
+            "empty_submitted_windows": int(counters.get("empty_submitted_windows", 0)),
+            "empty_submitted_messages": int(counters.get("empty_submitted_messages", 0)),
+            "empty_submitted_label": "사건 없음으로 제출",
+            "unsubmitted_windows": _count_remaining_windows(db, project_id=project_id),
+            "exhausted_windows": exhausted_win_cnt,
+            "exhausted_messages": exhausted_msg_cnt,
+            "unanalyzed_exhausted_label": "미분석(시도 소진)",
+            **ev_counts,
+            "event_count": int(counters.get("event_count", 0)),
+            "decision_count": int(counters.get("decision_count", 0)),
+            "decision_claim_count": int(
+                counters.get("decision_claim_count", decision_claim_count)
+            ),
+            "claim_id": summary_claim.id if summary_claim is not None else None,
+            "verification_status": (
+                summary_claim.verification_status if summary_claim is not None else None
+            ),
+            "uncertainty_reason": (
+                summary_claim.uncertainty_reason if summary_claim is not None else None
+            ),
+        },
+        max_chars=settings.mcp_max_response_chars,
+    )
 
 
 def get_log_window_service(
@@ -133,15 +293,31 @@ def get_log_window_service(
             "error": "PRIVATE_PROJECT_ONLY",
             "message": "비공개 로그 프로젝트에서만 사용할 수 있습니다.",
         }
+    if not resolve_project_consent(proj).allows_builder_processing:
+        return {
+            "error": "CONSENT_REQUIRED",
+            "message": "빌더 처리 동의(consent_to_builder_processing)가 필요합니다.",
+        }
+    if not project_has_verified_log(db, project_id):
+        return {
+            "error": "LOG_REQUIRED",
+            "message": (
+                "역할 분석을 실행하려면 검증된 대화 로그가 필요합니다. "
+                "먼저 submit_session_log로 로그를 제출하세요."
+            ),
+        }
 
     _exhaust_capped_issued_windows(
         db, project_id=project_id, max_attempts=settings.builder_window_max_attempts
     )
+    # TC-50: an open (ISSUED) window is always re-served first (oldest first) so a window that
+    # overlaps it can never be issued. New windows are computed only from unbound messages.
+    issued_windows = _issued_windows_oldest_first(db, project_id=project_id)
     excluded_ids = _excluded_window_evidence_ids(db, project_id=project_id)
     windows = build_unanalyzed_locator_windows(
         db, project_id=project_id, exclude_evidence_ids=excluded_ids
     )
-    if not windows:
+    if not issued_windows and not windows:
         exhausted_win_cnt, exhausted_msg_cnt = _count_exhausted_windows_and_messages(
             db, project_id=project_id
         )
@@ -161,31 +337,30 @@ def get_log_window_service(
             max_chars=settings.mcp_max_response_chars,
         )
 
-    target_win = windows[0]
-    ev_rows = db.scalars(
-        select(Evidence)
-        .where(Evidence.project_id == project_id, Evidence.id.in_(target_win.evidence_ids))
-        .order_by(Evidence.seq.asc(), Evidence.id.asc())
-    ).all()
-    ordered_ids = [ev.id for ev in ev_rows]
-    ordered_locators = [ev.locator for ev in ev_rows]
-
-    existing = db.scalars(
-        select(ExtractionWindow)
-        .where(
-            ExtractionWindow.project_id == project_id,
-            ExtractionWindow.status == "ISSUED",
-        )
-        .order_by(ExtractionWindow.issued_at.desc())
-    ).all()
-    win_row = next((w for w in existing if list(w.evidence_ids_json) == ordered_ids), None)
-    if win_row is None:
+    remaining_windows = len(issued_windows) + len(windows)
+    if issued_windows:
+        win_row = issued_windows[0]
+        ev_rows = db.scalars(
+            select(Evidence)
+            .where(
+                Evidence.project_id == project_id,
+                Evidence.id.in_(list(win_row.evidence_ids_json or [])),
+            )
+            .order_by(Evidence.seq.asc(), Evidence.id.asc())
+        ).all()
+    else:
+        target_win = windows[0]
+        ev_rows = db.scalars(
+            select(Evidence)
+            .where(Evidence.project_id == project_id, Evidence.id.in_(target_win.evidence_ids))
+            .order_by(Evidence.seq.asc(), Evidence.id.asc())
+        ).all()
         win_row = ExtractionWindow(
             id=f"win-{secrets.token_hex(8)}",
             project_id=project_id,
             status="ISSUED",
-            locator_list=ordered_locators,
-            evidence_ids_json=ordered_ids,
+            locator_list=[ev.locator for ev in ev_rows],
+            evidence_ids_json=[ev.id for ev in ev_rows],
             rubric_version=RUBRIC_VERSION,
             attempts=0,
             rejected_count=0,
@@ -216,22 +391,35 @@ def get_log_window_service(
         return {"error": "INVALID_CURSOR", "message": str(exc)}
 
     # S5 Blind guarantee: never include project goal, existing claims, decisions, or events.
-    return cap_tool_response(
+    response = cap_tool_response(
         {
             "project_id": project_id,
             "window_id": win_row.id,
             "status": win_row.status,
             "rubric_version": win_row.rubric_version,
             "extraction_rubric": _EXTRACTION_RUBRIC,
+            "tool_call_marker_note": TOOL_CALL_MARKER_NOTE,
             "attempts": win_row.attempts,
             "max_attempts": settings.builder_window_max_attempts,
-            "remaining_windows": len(windows),
+            "remaining_windows": remaining_windows,
             "total_messages_in_window": len(items),
+            # offset/has_more let cap_tool_response compute the right next_cursor when it has
+            # to drop trailing items to fit the builder's 6,000-char limit (pages >= 2).
+            "offset": page["offset"],
+            "has_more": page["has_more"],
             "items": page["items"],
             "next_cursor": page["next_cursor"],
         },
         max_chars=settings.mcp_max_response_chars,
     )
+    # ADR-027: remember only what actually reached the client (after the response cap).
+    delivered = response.get("items")
+    if isinstance(delivered, list):
+        WINDOW_DELIVERY.record(
+            win_row.id,
+            (it.get("evidence_id") for it in delivered if isinstance(it, dict)),
+        )
+    return response
 
 
 def submit_extracted_events_service(
@@ -251,6 +439,19 @@ def submit_extracted_events_service(
         return {
             "error": "PRIVATE_PROJECT_ONLY",
             "message": "비공개 로그 프로젝트에서만 사용할 수 있습니다.",
+        }
+    if not resolve_project_consent(proj).allows_builder_processing:
+        return {
+            "error": "CONSENT_REQUIRED",
+            "message": "빌더 처리 동의(consent_to_builder_processing)가 필요합니다.",
+        }
+    if not project_has_verified_log(db, project_id):
+        return {
+            "error": "LOG_REQUIRED",
+            "message": (
+                "역할 분석을 실행하려면 검증된 대화 로그가 필요합니다. "
+                "먼저 submit_session_log로 로그를 제출하세요."
+            ),
         }
 
     win_row = db.scalar(
@@ -280,6 +481,36 @@ def submit_extracted_events_service(
             ),
         }
 
+    # ADR-027: a window may span several get_log_window pages. Refuse (without spending an
+    # attempt) until every message of the window was delivered, so a submission made after
+    # reading only the first page cannot close the window over unread messages.
+    ordered_ids = list(
+        db.scalars(
+            select(Evidence.id)
+            .where(
+                Evidence.project_id == project_id,
+                Evidence.id.in_(list(win_row.evidence_ids_json or [])),
+            )
+            .order_by(Evidence.seq.asc(), Evidence.id.asc())
+        ).all()
+    )
+    undelivered = WINDOW_DELIVERY.first_undelivered(win_row.id, ordered_ids)
+    if undelivered is not None:
+        first_offset, missing_count = undelivered
+        return {
+            "error": "WINDOW_PAGES_NOT_READ",
+            "message": (
+                f"이 창의 메시지 {missing_count}건을 아직 받지 않았습니다. "
+                "get_log_window(cursor=next_cursor)로 같은 창의 나머지 메시지를 받은 뒤 "
+                "다시 제출하세요(시도 횟수는 차감되지 않았습니다)."
+            ),
+            "window_id": win_row.id,
+            "unread_messages": missing_count,
+            "total_messages_in_window": len(ordered_ids),
+            "next_cursor": encode_cursor(first_offset),
+            "attempts": win_row.attempts,
+        }
+
     win_row.attempts += 1
     if len(events) > settings.builder_max_events_per_window:
         if win_row.attempts >= settings.builder_window_max_attempts:
@@ -302,6 +533,11 @@ def submit_extracted_events_service(
     ).all()
     ev_by_locator = {ev.locator: ev for ev in ev_rows}
     allowed_locators = set(win_row.locator_list)
+    # TC-50 defense: a message already extracted through another SUBMITTED window is never
+    # extracted again (covers windows issued before the overlap fix).
+    already_submitted_ids = _submitted_locator_owner(
+        db, project_id=project_id, exclude_window_id=win_row.id
+    )
 
     accepted_ids: list[str] = []
     rejected_items: list[dict[str, Any]] = []
@@ -319,6 +555,11 @@ def submit_extracted_events_service(
             continue
 
         ev = ev_by_locator[locator]
+        if ev.id in already_submitted_ids:
+            rejected_items.append(
+                {"index": idx, "locator": locator, "reason": "LOCATOR_ALREADY_SUBMITTED"}
+            )
+            continue
         quote = str(item.get("quote") or "")
         quote_res = check_quote_in_excerpt(
             evidence_id=ev.id,
@@ -338,25 +579,18 @@ def submit_extracted_events_service(
             continue
 
         actor = str(item.get("actor") or "").strip()
-        expected_actor = _SPEAKER_TO_ACTOR.get(ev.speaker_role, "UNKNOWN")
-        if actor not in _VALID_ACTORS or actor != expected_actor:
-            rejected_items.append(
-                {
-                    "index": idx,
-                    "locator": locator,
-                    "reason": f"ACTOR_SPEAKER_MISMATCH(expected={expected_actor})",
-                }
-            )
-            continue
-
         action = str(item.get("action") or "").strip()
-        if action not in _VALID_ACTIONS:
-            rejected_items.append({"index": idx, "locator": locator, "reason": "INVALID_ACTION"})
-            continue
-
         raw_summary = str(item.get("summary") or "").strip()
-        if not raw_summary or len(raw_summary) > settings.builder_event_summary_max_chars:
-            rejected_items.append({"index": idx, "locator": locator, "reason": "INVALID_SUMMARY"})
+        # TC-55: same validation function as the local / server LLM / seed paths.
+        passed, reason = validate_event_against_evidence(
+            actor=actor,
+            action=action,
+            summary=raw_summary,
+            speaker_role=ev.speaker_role,
+            summary_max_chars=settings.builder_event_summary_max_chars,
+        )
+        if not passed:
+            rejected_items.append({"index": idx, "locator": locator, "reason": reason})
             continue
 
         # S1: Ignore any verification_status submitted by the builder; server computes it later.
@@ -396,6 +630,8 @@ def submit_extracted_events_service(
         win_row.status = "EXHAUSTED"
 
     db.commit()
+    if win_row.status in {"SUBMITTED", "SUBMITTED_EMPTY", "EXHAUSTED"}:
+        WINDOW_DELIVERY.forget(win_row.id)
     return cap_tool_response(
         {
             "project_id": project_id,
@@ -434,6 +670,21 @@ def finalize_builder_extraction_service(
             "error": "PRIVATE_PROJECT_ONLY",
             "message": "비공개 로그 프로젝트에서만 사용할 수 있습니다.",
         }
+    if not resolve_project_consent(proj).allows_builder_processing:
+        return {
+            "accepted": False,
+            "error": "CONSENT_REQUIRED",
+            "message": "빌더 처리 동의(consent_to_builder_processing)가 필요합니다.",
+        }
+    if not project_has_verified_log(db, project_id):
+        return {
+            "accepted": False,
+            "error": "LOG_REQUIRED",
+            "message": (
+                "역할 분석을 실행하려면 검증된 대화 로그가 필요합니다. "
+                "먼저 submit_session_log로 로그를 제출하세요."
+            ),
+        }
 
     _exhaust_capped_issued_windows(
         db, project_id=project_id, max_attempts=settings.builder_window_max_attempts
@@ -461,6 +712,48 @@ def finalize_builder_extraction_service(
                 "먼저 get_log_window와 submit_extracted_events를 실행하세요."
             ),
         }
+
+    # TC-51 (1): only windows not yet folded into a finalize run count as "new". Finalize marks
+    # every message of the windows it consumes (analyzed_run_id), so a window is pending when
+    # any of its messages is still unmarked. No schema change is needed for this criterion.
+    candidate_ev_ids = {
+        eid
+        for w in (*submitted_windows, *empty_submitted_windows)
+        for eid in (w.evidence_ids_json or [])
+    }
+    pending_ev_ids = (
+        set(
+            db.scalars(
+                select(Evidence.id).where(
+                    Evidence.project_id == project_id,
+                    Evidence.id.in_(list(candidate_ev_ids)),
+                    Evidence.analyzed_run_id.is_(None),
+                )
+            ).all()
+        )
+        if candidate_ev_ids
+        else set()
+    )
+
+    def _pending(win: ExtractionWindow) -> bool:
+        return bool(pending_ev_ids.intersection(win.evidence_ids_json or []))
+
+    previous_run = db.scalar(
+        select(AgentRun)
+        .where(AgentRun.project_id == project_id, AgentRun.mode == "builder_extraction")
+        .order_by(AgentRun.created_at.desc(), AgentRun.id.desc())
+        .limit(1)
+    )
+    new_submitted = [w for w in submitted_windows if _pending(w)]
+    new_empty = [w for w in empty_submitted_windows if _pending(w)]
+    if not new_submitted and not new_empty:
+        if previous_run is not None:
+            return _reused_finalize_response(
+                db, settings, project_id=project_id, run=previous_run
+            )
+        # No earlier builder run recorded: treat every submitted window as this run's input.
+        new_submitted, new_empty = list(submitted_windows), list(empty_submitted_windows)
+    submitted_windows, empty_submitted_windows = new_submitted, new_empty
 
     run_id = uuid.uuid4().hex[:16]
     db.add(
@@ -507,47 +800,21 @@ def finalize_builder_extraction_service(
 
     decision_ids = rederive_project_decisions(db, project_id=project_id, goal=clean_goal)
 
+    # TC-26 run-unit rule: the summary claim covers only the events of this run's new windows.
     builder_events = db.scalars(
         select(DevelopmentEvent).where(
             DevelopmentEvent.project_id == project_id,
             DevelopmentEvent.window_id.in_(submitted_win_ids),
         )
     ).all()
-    ev_links = db.execute(
-        select(
-            EventEvidence.event_id,
-            Evidence.locator,
-            Evidence.tool_names_json,
-            Evidence.source_id,
-        )
-        .join(
-            Evidence,
-            (EventEvidence.project_id == Evidence.project_id)
-            & (EventEvidence.evidence_id == Evidence.id),
-        )
-        .where(
-            EventEvidence.project_id == project_id,
-            EventEvidence.event_id.in_([e.id for e in builder_events]),
-        )
-    ).all()
-
-    locators_by_event: dict[str, list[str]] = {}
-    has_tool_by_event: dict[str, bool] = {}
-    for eid, loc, tools, _sid in ev_links:
-        locators_by_event.setdefault(eid, []).append(loc)
-        if tools:
-            has_tool_by_event[eid] = True
-
-    from app.db.models import Source
-
-    has_code_source = (
-        db.scalar(
-            select(Source.id)
-            .where(Source.project_id == project_id, Source.kind.in_(GIT_CODE_KINDS))
-            .limit(1)
-        )
-        is not None
+    link_facts = collect_event_link_facts(
+        db, project_id=project_id, event_ids=[e.id for e in builder_events]
     )
+    locators_by_event = link_facts.locators_by_event
+
+    # TC-51 (2): code evidence counts only when linked to the summarized events, not when any
+    # git_code Source exists in the project (e.g. created by an earlier TC-33 cross-check).
+    has_code_source = link_facts.has_code_evidence
 
     extracted_for_sem: list[ExtractedEvent] = []
     all_locators: list[str] = []
@@ -563,15 +830,18 @@ def finalize_builder_extraction_service(
             )
         )
 
-    # TC-34 (5): IMPLEMENT/VERIFY without tool-call message or code evidence -> UNDETERMINED
+    # TC-34 (5) / TC-49: IMPLEMENT/VERIFY lift the UNDETERMINED cap only with a matching tool
+    # kind on the cited message or code evidence linked to these events (TC-51 (2));
+    # CORROBORATED needs linked source groups.
     has_code_or_tool = compute_has_code_or_tool_evidence(
         builder_events,
-        has_tool_by_event=has_tool_by_event,
+        link_facts=link_facts,
         has_code_source=has_code_source,
     )
     verification = verify_claim_semantics(
         events=extracted_for_sem,
         has_code_or_test_evidence=has_code_or_tool,
+        source_groups=link_facts.source_groups,
     )
 
     claim_id = uuid.uuid4().hex[:16]
@@ -583,6 +853,7 @@ def finalize_builder_extraction_service(
             verification_status=verification.verification_status,
             uncertainty_reason=verification.uncertainty_reason,
             created_run_id=run_id,
+            claim_kind="summary",
         )
     )
     db.flush()
@@ -602,8 +873,16 @@ def finalize_builder_extraction_service(
                 relation_status="supports",
             )
         )
+    summary_claim = db.get(Claim, claim_id)
+    if summary_claim is not None:
+        reconcile_status_with_linked_groups(
+            summary_claim,
+            linked_groups=claim_source_groups(
+                db, project_id=project_id, evidence_ids=linked_claim_ev
+            ),
+        )
 
-    repo_root, allowed_scope = resolve_private_project_repo_context(db, settings, proj)
+    repo_root, allowed_scope = resolve_crosscheck_repo_context(db, settings, proj)
     decision_claim_ids = generate_decision_claims(
         db,
         project_id=project_id,
@@ -612,21 +891,45 @@ def finalize_builder_extraction_service(
         decision_ids=decision_ids,
         repo_root=repo_root,
         allowed_scope=allowed_scope,
+        commit_range=settings.crosscheck_commit_range,
     )
 
-    excluded_ids = _excluded_window_evidence_ids(db, project_id=project_id)
-    remaining_windows = build_unanalyzed_locator_windows(
-        db, project_id=project_id, exclude_evidence_ids=excluded_ids
-    )
+    remaining_window_count = _count_remaining_windows(db, project_id=project_id)
     exhausted_win_cnt, exhausted_msg_cnt = _count_exhausted_windows_and_messages(
         db, project_id=project_id
     )
     ev_counts = count_project_evidence_analysis(db, project_id)
+    run_row = db.get(AgentRun, run_id)
+    if run_row is not None:
+        run_row.counters = {
+            **(run_row.counters or {}),
+            "empty_submitted_messages": len(set(empty_ev_ids)),
+            "event_count": len(builder_events),
+            "decision_count": len(decision_ids),
+            "decision_claim_count": len(decision_claim_ids),
+        }
     db.commit()
+    job_id = (
+        _ensure_finalize_job(
+            db,
+            project_id=project_id,
+            run=run_row,
+            summary={
+                "submitted_windows": len(submitted_windows),
+                "event_count": len(builder_events),
+                "decision_count": len(decision_ids),
+                "decision_claim_count": len(decision_claim_ids),
+            },
+        )
+        if run_row is not None
+        else None
+    )
 
     return cap_tool_response(
         {
             "accepted": True,
+            "reused": False,
+            "job_id": job_id,
             "mode": "finalize_builder_extraction",
             "project_id": project_id,
             "run_id": run_id,
@@ -636,7 +939,7 @@ def finalize_builder_extraction_service(
             "empty_submitted_windows": len(empty_submitted_windows),
             "empty_submitted_messages": len(set(empty_ev_ids)),
             "empty_submitted_label": "사건 없음으로 제출",
-            "unsubmitted_windows": len(remaining_windows),
+            "unsubmitted_windows": remaining_window_count,
             "exhausted_windows": exhausted_win_cnt,
             "exhausted_messages": exhausted_msg_cnt,
             "unanalyzed_exhausted_label": "미분석(시도 소진)",
@@ -645,8 +948,16 @@ def finalize_builder_extraction_service(
             "decision_count": len(decision_ids),
             "decision_claim_count": len(decision_claim_ids),
             "claim_id": claim_id,
-            "verification_status": verification.verification_status,
-            "uncertainty_reason": verification.uncertainty_reason,
+            "verification_status": (
+                summary_claim.verification_status
+                if summary_claim is not None
+                else verification.verification_status
+            ),
+            "uncertainty_reason": (
+                summary_claim.uncertainty_reason
+                if summary_claim is not None
+                else verification.uncertainty_reason
+            ),
         },
         max_chars=settings.mcp_max_response_chars,
     )

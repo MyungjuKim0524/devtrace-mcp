@@ -20,6 +20,7 @@ from app.core.config import Settings, get_settings, is_placeholder_secret
 from app.db.session import create_db_engine, create_session_factory
 from app.services.contest_private_logs import cleanup_expired_private_projects
 from app.services.demo_seed import load_demo_seed_into_db
+from app.services.learning_service import cleanup_expired_learning_sessions
 from app.tools.contest_mcp_common import SlidingWindowRateLimiter, verify_api_key_header
 from app.tools.contest_mcp_server import create_contest_mcp_server
 
@@ -111,6 +112,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         cleanup_expired_private_projects(db, resolved_settings)
                 except Exception:  # noqa: BLE001
                     _logger.warning("Periodic expired private project cleanup failed.")
+                try:
+                    with session_factory() as db:
+                        cleanup_expired_learning_sessions(db)
+                except Exception:  # noqa: BLE001
+                    _logger.warning("Periodic expired learning session cleanup failed.")
 
             async def _periodic_cleanup() -> None:
                 while True:
@@ -163,6 +169,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 cleanup_expired_private_projects(db, resolved_settings)
         except Exception:
             _logger.warning("Startup expired private project cleanup skipped.")
+        try:
+            with session_factory() as db:
+                cleanup_expired_learning_sessions(db)
+        except Exception:
+            _logger.warning("Startup expired learning session cleanup skipped.")
         rate_limiter = SlidingWindowRateLimiter(resolved_settings.mcp_rate_limit_per_minute)
         max_bytes = resolved_settings.mcp_max_request_bytes
         header_name = resolved_settings.mcp_api_key_header
@@ -271,6 +282,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         app.mount("/", mcp_server.streamable_http_app())
         return app
+
+    try:
+        with session_factory() as db:
+            cleanup_expired_learning_sessions(db)
+    except Exception:
+        _logger.warning("Startup expired learning session cleanup skipped.")
 
     local_header_name = resolved_settings.local_api_key_header
     expected_local_key = resolved_settings.local_api_key.strip()
@@ -406,6 +423,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "Content-Type",
             local_header_name,
             "X-Confirm-Project-Id",
+            "Idempotency-Key",
         ],
     )
     app.include_router(v1_router)

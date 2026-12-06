@@ -31,6 +31,7 @@ class LLMProjectContext(BaseModel):
     external_transfer_consent: bool = False
     redaction_file: Path | None = None
     max_excerpt_chars: int = 4000
+    max_excerpt_tokens: int | None = None
 
 
 class ContestProfileLLMDisabledError(RuntimeError):
@@ -60,6 +61,7 @@ class OutboundPolicyLLMClient:
             external_transfer_consent=self._context.external_transfer_consent,
             redaction_file=self._context.redaction_file,
             max_chars=self._context.max_excerpt_chars,
+            max_tokens=self._context.max_excerpt_tokens,
         )
         safe_user = prepare_outbound_excerpt(
             request.user_prompt,
@@ -67,6 +69,7 @@ class OutboundPolicyLLMClient:
             external_transfer_consent=self._context.external_transfer_consent,
             redaction_file=self._context.redaction_file,
             max_chars=self._context.max_excerpt_chars,
+            max_tokens=self._context.max_excerpt_tokens,
         )
         sanitized_request = request.model_copy(
             update={"system_prompt": safe_system, "user_prompt": safe_user}

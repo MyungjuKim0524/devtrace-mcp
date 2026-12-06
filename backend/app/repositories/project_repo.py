@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.fs import remove_tree
 from app.db.models import Evidence, Project, Source
 
 
@@ -63,7 +63,7 @@ class ProjectRepository:
                 and target_dir.is_relative_to(resolved_base)
                 and target_dir.is_dir()
             ):
-                shutil.rmtree(target_dir)
+                remove_tree(target_dir)
         # Delete filesystem artifacts before committing the DB deletion. If a
         # filesystem operation fails, the project row remains discoverable so
         # retention cleanup can retry instead of orphaning sensitive artifacts.
