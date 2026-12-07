@@ -18,6 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.agent.harness import ExecutionBudget
+from app.agent.semantic_verifier import REASON_CONFLICT
 from app.core.config import Settings
 from app.db.models import (
     AgentRun,
@@ -813,9 +814,12 @@ def verify_claim_service(
             support_ev_ids = {
                 ce.evidence_id for ce in ce_rows if ce.relation_status == "supports"
             }
+            # A conflict is a stored `contradicts` link, or the verifier's conflict reason.
+            # Not the word "충돌": the old shared reason also covered "no evidence" (seed data
+            # keeps it), which made an evidence-less claim read as a conflict.
             has_conflict = bool(conflict_links) or (
                 claim_row.verification_status == "UNDETERMINED"
-                and "충돌" in (claim_row.uncertainty_reason or "")
+                and (claim_row.uncertainty_reason or "") == REASON_CONFLICT
             )
             run_row = (
                 db.get(AgentRun, claim_row.created_run_id) if claim_row.created_run_id else None

@@ -19,6 +19,13 @@ VerificationStatus = Literal[
 ]
 
 
+# Two distinct reasons (2026-12-07 TC-60 regression): one shared sentence ("근거가 누락되었거나
+# ... 충돌") was written for both causes, and verify_claim read the word "충돌" as a conflict,
+# so a claim with no evidence was reported as EVIDENCE_CONFLICT.
+REASON_NO_EVENTS = "연결된 사건 근거가 없어 판단을 보류합니다."
+REASON_CONFLICT = "서로 맞지 않는 근거(문서·구현 간 충돌)가 있어 판단을 보류합니다."
+
+
 class SemanticVerificationOutput(BaseModel):
     verification_status: VerificationStatus
     uncertainty_reason: str | None = None
@@ -47,7 +54,7 @@ def verify_claim_semantics(
     if has_conflict or not events:
         return SemanticVerificationOutput(
             verification_status="UNDETERMINED",
-            uncertainty_reason="근거가 누락되었거나 문서·구현 간 충돌이 있습니다.",
+            uncertainty_reason=REASON_CONFLICT if has_conflict else REASON_NO_EVENTS,
         )
 
     actions = {ev.action for ev in events}

@@ -43,7 +43,9 @@ from app.tools.git_runner import (
 )
 from app.tools.scope_guard import is_sensitive_path
 
-ANALYSIS_VERSION = 2
+# 3 (2026-12-07): total commit count and analysis scope added; a stored v2 summary reported
+# the 30-item timeline length as the commit count, so it must not be reused.
+ANALYSIS_VERSION = 3
 
 _AI_COAUTHOR_RE = re.compile(
     r"(?:co-authored-by\s*:.*?(?:claude|copilot|gemini|chatgpt|cursor|anthropic|openai|aider|devin)"
@@ -283,6 +285,7 @@ def _analyze_cloned_repo(
     max_doc_files: int = 20,
     max_doc_bytes: int = 65536,
     doc_excerpt_max_chars: int = 400,
+    total_commit_count: int | None = None,
 ) -> dict[str, Any]:
     """Run deterministic Git-only analysis (timeline, areas, AI signals, docs)."""
     raw_log = run_git(
@@ -393,9 +396,10 @@ def _analyze_cloned_repo(
         for line in raw_tree.splitlines()
         if line.strip() and not is_sensitive_path(line.strip())
     ]
-    docs = sorted(
+    all_docs = sorted(
         _mask(f) for f in all_files if _DOC_NAME_RE.search(f) or _is_instruction_file(f)
-    )[:50]
+    )
+    docs = all_docs[:50]
     allowed_scope = _derive_allowed_scope(all_files)
     doc_evidences = _collect_repo_doc_evidences(
         repo_dir,
@@ -422,6 +426,22 @@ def _analyze_cloned_repo(
         "changed_files": changed_files[:50],
         "ai_tool_signal_commits": ai_tool_signal_commits[:30],
         "ai_tool_signal_count": len(ai_tool_signal_commits),
+        # Each count below covers a different window of recent commits; say so, or the
+        # list lengths read as totals (2026-12-07: "30 commits, 45 AI signals").
+        "total_commit_count": total_commit_count,
+        "analysis_scope": {
+            "commits_scanned_for_ai_signals": len(commit_timeline),
+            "commits_in_area_summary": len(files_by_commit),
+            "commits_in_changed_files": min(20, len(commit_timeline)),
+            "docs_total": len(all_docs),
+            "notice": (
+                "total_commit_count가 저장소 전체 커밋 수다. ai_tool_signal_count는 최근 "
+                "commits_scanned_for_ai_signals개, area_summary는 최근 "
+                "commits_in_area_summary개, changed_files는 최근 commits_in_changed_files개 "
+                "커밋만 센 값이다. commit_timeline·commit_details·docs 목록은 길이 상한이 "
+                "있으므로 목록 길이를 전체 개수로 쓰지 않는다."
+            ),
+        },
         "docs": docs,
         "doc_evidence_count": len(doc_evidences),
         "allowed_scope": allowed_scope,
@@ -551,6 +571,7 @@ def _run_registration_job(
                 max_doc_files=settings.repo_doc_max_files,
                 max_doc_bytes=settings.repo_doc_max_bytes,
                 doc_excerpt_max_chars=settings.repo_doc_excerpt_max_chars,
+                total_commit_count=commit_count,
             )
         except (GitRunnerError, ValueError) as exc:
             remove_tree(target_dir, ignore_errors=True)
@@ -643,7 +664,8 @@ def _run_registration_job(
                     actor="UNDETERMINED",
                     action="git_history_observed",
                     summary=_mask(
-                        f"공개 저장소 Git 이력 관측 ({len(analysis['commit_timeline'])}건 커밋, "
+                        f"공개 저장소 Git 이력 관측 (전체 커밋 {commit_count}건, "
+                        f"최근 {analysis['analysis_scope']['commits_scanned_for_ai_signals']}건 중 "
                         f"AI 도구 관여 커밋 신호 {analysis['ai_tool_signal_count']}건)"
                     ),
                 )
