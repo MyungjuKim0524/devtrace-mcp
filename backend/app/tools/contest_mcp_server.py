@@ -24,6 +24,7 @@ from app.services.contest_builder_extraction import (
     get_log_window_service,
     submit_extracted_events_service,
 )
+from app.services.contest_export import export_private_project_service
 from app.services.contest_investigation import (
     get_investigation_status_service,
     start_log_investigation_service,
@@ -637,7 +638,7 @@ def create_contest_mcp_server(
     def submit_session_log(
         project_id: str,
         project_token: str,
-        content: str,
+        content: str = "",
         log_format: str = "claude_code_jsonl",
         redact_terms: list[str] | None = None,
         mode: str = "confirm",
@@ -646,12 +647,13 @@ def create_contest_mcp_server(
         """미리보기로 확인받은 대화 로그 조각을 마스킹된 근거로 저장합니다(원문·가릴 단어 미보관).
 
         먼저 preview_session_log로 마스킹 결과를 사용자에게 보여 확인받고, 받은 1회용
-        preview_token과 같은 content·log_format·redact_terms로 호출해야 저장됩니다.
-        preview_token이 없으면 PREVIEW_REQUIRED로 거절합니다.
-        mode: confirm(기본, preview_token 검증 저장) | preview(미리보기).
+        preview_token으로 호출해야 저장됩니다(없으면 PREVIEW_REQUIRED로 거절).
+        미리보기 직후(600초 이내·동시 32개 보관 범위)에는 content를 생략할 수 있습니다.
+        토큰이 만료됐거나 서버 재시작·상한 초과로 제거된 경우 PREVIEW_TOKEN_EXPIRED로 거절되므로
+        미리보기를 다시 실행하거나 같은 content·log_format·redact_terms를 함께 전달하세요.
+        mode: confirm(기본, preview_token 검증 저장) | preview(미리보기, content 필수).
         log_format: claude_code_jsonl 또는 plain_text.
-        예시: submit_session_log(project_id="prv-...", project_token="dtp_...", content="...",
-        preview_token="...")
+        예시: submit_session_log(project_id="prv-...", project_token="dtp_...", preview_token="...")
         """
         with session_factory() as db:
             return submit_session_log_service(
@@ -659,7 +661,7 @@ def create_contest_mcp_server(
                 settings,
                 project_id=project_id,
                 project_token=project_token,
-                content=content,
+                content=content if content != "" else None,
                 log_format=log_format,
                 redact_terms=redact_terms,
                 mode=mode,
@@ -682,6 +684,33 @@ def create_contest_mcp_server(
                 settings,
                 project_id=project_id,
                 project_token=project_token,
+            )
+
+    @mcp.tool()
+    @_safe_tool
+    def export_private_project(
+        project_id: str,
+        project_token: str,
+        table: str | None = None,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """로컬 앱 가져오기 전용: 비공개 프로젝트 저장 결과를 표 단위로 내보냅니다(읽기 전용).
+
+        대화 에이전트는 이 도구를 호출하지 않습니다(조사·설명에는 보고서·결정 추적 도구를 씁니다).
+        table 없이 부르면 표별 행 수를, table을 주면 그 표를 페이지 단위로 돌려줍니다.
+        예시: export_private_project(project_id="prv-...", project_token="dtp_...",
+        table="evidence")
+        """
+        with session_factory() as db:
+            return export_private_project_service(
+                db,
+                settings,
+                project_id=project_id,
+                project_token=project_token,
+                table=table,
+                cursor=cursor,
+                limit=limit,
             )
 
     @mcp.tool()

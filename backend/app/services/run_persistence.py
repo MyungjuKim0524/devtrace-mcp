@@ -1099,6 +1099,15 @@ def _is_diff_relevant_to_events(
     return bool(tokens & added_tokens)
 
 
+_TEST_COUNT_RE = re.compile(r"(\d+)\s+(passed|failed|errors?)\b", re.IGNORECASE)
+
+
+def _test_count(result: str) -> int | None:
+    """Tests run in one record (passed + failed + errors), or None when no count is shown."""
+    counts = [int(m.group(1)) for m in _TEST_COUNT_RE.finditer(result)]
+    return sum(counts) if counts else None
+
+
 def _classify_test_verification(
     db: Session,
     *,
@@ -1121,6 +1130,7 @@ def _classify_test_verification(
             Evidence.speaker_role,
             Evidence.safe_excerpt,
             Source.kind,
+            Evidence.seq,
         )
         .join(
             Evidence,
@@ -1139,13 +1149,18 @@ def _classify_test_verification(
 
     passed_ids: list[str] = []
     failed_ids: list[str] = []
-    for _, eid, speaker_role, excerpt, kind in rows:
+    # (log position, evidence id, outcome, tests counted or None) per result record (ADR-031 ②)
+    records: list[tuple[int, str, str, int | None]] = []
+    for _, eid, speaker_role, excerpt, kind, seq in rows:
         if kind not in CONVERSATION_LOG_KINDS or speaker_role != "tool":
             continue
         text = (excerpt or "").strip()
         if not text or text.startswith("[도구 호출:"):
             continue
         result_lines: list[str] = []
+        # pytest prints "FAILED path::test - Error" lines before the "1 failed, 6 passed" count
+        # line; keep reading so the count is not lost (ADR-031 ②).
+        saw_failed_line = False
         for line in text.splitlines():
             line = line.strip(" =")
             prefix, sep, result = line.partition(":")
@@ -1158,23 +1173,51 @@ def _classify_test_verification(
                 # Vitest "Tests  1 failed | 6 passed (7)", Jest "Tests: 1 failed, 6 passed, 7 total"
                 result_lines.append(js_summary.group(1))
             elif line.startswith(("FAILED ", "FAIL ")):
-                failed_ids.append(eid)
-                break
+                saw_failed_line = True
             elif line.startswith("PASS "):
                 result_lines.append("1 passed")
-        else:
-            result = "\n".join(result_lines)
-            if _TEST_FAIL_RE.search(result):
-                failed_ids.append(eid)
-            elif _TEST_PASS_RE.search(result):
-                passed_ids.append(eid)
+        result = "\n".join(result_lines)
+        total = _test_count(result)
+        if saw_failed_line or _TEST_FAIL_RE.search(result):
+            failed_ids.append(eid)
+            records.append((int(seq or 0), eid, "FAILED", total))
+        elif _TEST_PASS_RE.search(result):
+            passed_ids.append(eid)
+            records.append((int(seq or 0), eid, "PASSED", total))
 
     if passed_ids and failed_ids:
+        # ADR-031 ②: a failure followed by a full re-run that passes is history, not a
+        # contradiction. The latest record decides when it covers at least as many tests as
+        # every earlier opposite record; a narrower re-run or unknown counts stays CONFLICT.
+        latest = max(records, key=lambda r: (r[0], r[1]))
+        opposite = [r for r in records if r[2] != latest[2]]
+        latest_total = latest[3]
+        opposite_totals = [r[3] for r in opposite]
+        if (
+            latest_total is not None
+            and opposite_totals
+            and all(t is not None for t in opposite_totals)
+            and latest_total >= max(t for t in opposite_totals if t is not None)
+        ):
+            final, earlier = ("통과", "실패") if latest[2] == "PASSED" else ("실패", "통과")
+            return (
+                latest[2],
+                [latest[1]],
+                (
+                    f"로그상 마지막 테스트 결과({latest_total}개)는 {final}입니다. "
+                    f"그 전에 {earlier} 결과 {len(opposite)}건이 관측되었습니다"
+                    "(마지막 실행이 이전 실행 이상의 테스트를 포함)."
+                ),
+            )
         all_ids = list(dict.fromkeys([*passed_ids, *failed_ids]))
         return (
             "CONFLICT",
             all_ids,
-            "통과한 테스트 결과와 실패한 테스트 결과가 함께 관측되어 상충합니다.",
+            (
+                "통과한 테스트 결과와 실패한 테스트 결과가 함께 관측되어 상충합니다"
+                "(마지막 실행의 테스트 수가 이전 실행보다 적거나 확인되지 않아 "
+                "순서로 판정하지 않음)."
+            ),
         )
     if failed_ids:
         return (

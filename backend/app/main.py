@@ -424,6 +424,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             local_header_name,
             "X-Confirm-Project-Id",
             "Idempotency-Key",
+            # TC-61 remote bridge endpoints (review follow-up, same class as CR-02).
+            "X-Project-Token",
         ],
     )
     app.include_router(v1_router)

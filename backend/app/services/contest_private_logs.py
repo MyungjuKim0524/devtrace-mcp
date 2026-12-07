@@ -11,6 +11,7 @@ import re
 import secrets
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -120,6 +121,7 @@ def cleanup_expired_private_projects(
             try:
                 if repo.delete_project(pid, log_dir=settings.log_dir, repos_dir=settings.repos_dir):
                     deleted_count += 1
+                    purge_preview_cache_for_project(pid)
             except Exception as exc:  # noqa: BLE001
                 db.rollback()
                 failed_in_run += 1
@@ -421,6 +423,67 @@ def _redaction_policy_digest(key: bytes, settings: Settings, validated_terms: li
     return _hmac_hex(key, canonical)
 
 
+_PREVIEW_CACHE_MAX_ENTRIES = 32
+_PREVIEW_CACHE_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedPreviewEntry:
+    """Masked preview result retained in memory only for token TTL (no raw content/redact_terms)."""
+
+    project_id: str
+    source_kind: str
+    log_format: str
+    format_version: str | None
+    messages: tuple[_PreparedMessage, ...]
+    truncated: bool
+    expires_at_ts: int
+    # Save position the preview was prepared for. Locators embed external_id and the message
+    # budget depends on the stored count, so the cached result is valid only if nothing was
+    # stored in between (otherwise PREVIEW_STALE; the content path recomputes them).
+    external_id: str
+    existing_chunks: int
+    existing_msg_count: int
+
+
+_PREVIEW_CACHE: OrderedDict[str, _CachedPreviewEntry] = OrderedDict()
+
+
+def _prune_expired_preview_cache_locked(now_ts: int) -> None:
+    expired = [k for k, entry in _PREVIEW_CACHE.items() if now_ts > entry.expires_at_ts]
+    for k in expired:
+        _PREVIEW_CACHE.pop(k, None)
+
+
+def _store_preview_cache(jti: str, entry: _CachedPreviewEntry, *, now_ts: int) -> None:
+    with _PREVIEW_CACHE_LOCK:
+        _prune_expired_preview_cache_locked(now_ts)
+        _PREVIEW_CACHE[jti] = entry
+        _PREVIEW_CACHE.move_to_end(jti)
+        while len(_PREVIEW_CACHE) > _PREVIEW_CACHE_MAX_ENTRIES:
+            _PREVIEW_CACHE.popitem(last=False)
+
+
+def _get_preview_cache(jti: str, *, now_ts: int) -> _CachedPreviewEntry | None:
+    with _PREVIEW_CACHE_LOCK:
+        _prune_expired_preview_cache_locked(now_ts)
+        return _PREVIEW_CACHE.get(jti)
+
+
+def _pop_preview_cache(jti: str) -> _CachedPreviewEntry | None:
+    with _PREVIEW_CACHE_LOCK:
+        return _PREVIEW_CACHE.pop(jti, None)
+
+
+def purge_preview_cache_for_project(project_id: str) -> int:
+    """Drop cached masked previews of a deleted/expired project (deletion is immediate)."""
+    with _PREVIEW_CACHE_LOCK:
+        keys = [k for k, entry in _PREVIEW_CACHE.items() if entry.project_id == project_id]
+        for k in keys:
+            _PREVIEW_CACHE.pop(k, None)
+        return len(keys)
+
+
 def _issue_preview_token(
     key: bytes,
     *,
@@ -430,13 +493,14 @@ def _issue_preview_token(
     validated_terms: list[str],
     settings: Settings,
     now: datetime,
-) -> tuple[str, int]:
+) -> tuple[str, int, str, int]:
     ttl = settings.preview_token_ttl_seconds
     iat = int(now.timestamp())
     exp = iat + ttl
+    jti = secrets.token_hex(16)
     payload = {
         "v": 1,
-        "jti": secrets.token_hex(16),
+        "jti": jti,
         "pid": project_id,
         "fmt": log_format,
         "ch": _hmac_hex(key, content),
@@ -448,7 +512,7 @@ def _issue_preview_token(
     b64_payload = base64.urlsafe_b64encode(raw_json).decode("ascii").rstrip("=")
     sig = hmac.new(key, b64_payload.encode("ascii"), hashlib.sha256).digest()
     b64_sig = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
-    return f"{b64_payload}.{b64_sig}", ttl
+    return f"{b64_payload}.{b64_sig}", ttl, jti, exp
 
 
 def _verify_preview_token(
@@ -456,9 +520,9 @@ def _verify_preview_token(
     *,
     token: str,
     project_id: str,
-    content: str,
-    log_format: str,
-    validated_terms: list[str],
+    content: str | None,
+    log_format: str | None,
+    validated_terms: list[str] | None,
     settings: Settings,
     now: datetime,
 ) -> tuple[str | None, int | None, dict[str, str] | None]:
@@ -534,31 +598,32 @@ def _verify_preview_token(
                 "message": "다른 프로젝트의 미리보기 토큰은 사용할 수 없습니다.",
             },
         )
-    if payload.get("fmt") != log_format:
-        return (
-            None,
-            None,
-            {"error": "PREVIEW_FORMAT_MISMATCH", "message": "미리보기와 다른 로그 형식입니다."},
-        )
-    if not hmac.compare_digest(str(payload.get("ch") or ""), _hmac_hex(key, content)):
-        return (
-            None,
-            None,
-            {
-                "error": "PREVIEW_CONTENT_MISMATCH",
-                "message": "미리보기 이후 로그 본문이 변경되었습니다.",
-            },
-        )
-    expected_rp = _redaction_policy_digest(key, settings, validated_terms)
-    if not hmac.compare_digest(str(payload.get("rp") or ""), expected_rp):
-        return (
-            None,
-            None,
-            {
-                "error": "PREVIEW_POLICY_MISMATCH",
-                "message": "미리보기 이후 가릴 단어 또는 마스킹 정책이 변경되었습니다.",
-            },
-        )
+    if content is not None:
+        if payload.get("fmt") != log_format:
+            return (
+                None,
+                None,
+                {"error": "PREVIEW_FORMAT_MISMATCH", "message": "미리보기와 다른 로그 형식입니다."},
+            )
+        if not hmac.compare_digest(str(payload.get("ch") or ""), _hmac_hex(key, content)):
+            return (
+                None,
+                None,
+                {
+                    "error": "PREVIEW_CONTENT_MISMATCH",
+                    "message": "미리보기 이후 로그 본문이 변경되었습니다.",
+                },
+            )
+        expected_rp = _redaction_policy_digest(key, settings, validated_terms or [])
+        if not hmac.compare_digest(str(payload.get("rp") or ""), expected_rp):
+            return (
+                None,
+                None,
+                {
+                    "error": "PREVIEW_POLICY_MISMATCH",
+                    "message": "미리보기 이후 가릴 단어 또는 마스킹 정책이 변경되었습니다.",
+                },
+            )
 
     return jti, exp, None
 
@@ -869,7 +934,7 @@ def _preview_session_log(
 
     preview_truncated = len(masked_preview) < len(batch.messages)
     now = datetime.now(UTC)
-    token, ttl = _issue_preview_token(
+    token, ttl, jti, exp = _issue_preview_token(
         signing_key,
         project_id=project_id,
         content=content,
@@ -877,6 +942,22 @@ def _preview_session_log(
         validated_terms=validated_terms,
         settings=settings,
         now=now,
+    )
+    _store_preview_cache(
+        jti,
+        _CachedPreviewEntry(
+            project_id=project_id,
+            source_kind=batch.source_kind,
+            log_format=batch.log_format,
+            format_version=batch.parsed.format_version,
+            messages=tuple(batch.messages),
+            truncated=batch.truncated,
+            expires_at_ts=exp,
+            external_id=batch.external_id,
+            existing_chunks=batch.existing_chunks,
+            existing_msg_count=batch.existing_msg_count,
+        ),
+        now_ts=int(now.timestamp()),
     )
     return cap_tool_response(
         {
@@ -912,7 +993,7 @@ def submit_session_log_service(
     *,
     project_id: str,
     project_token: str,
-    content: str,
+    content: str | None = None,
     log_format: str = "claude_code_jsonl",
     redact_terms: list[str] | None = None,
     mode: str = "confirm",
@@ -921,7 +1002,9 @@ def submit_session_log_service(
     """Store masked Evidence excerpts only after a confirmed preview (raw logs never kept).
 
     mode="preview" delegates to preview_session_log_service (zero DB writes).
-    mode="confirm" verifies the 1-time preview_token and stores in a single transaction.
+    mode="confirm" verifies the 1-time preview_token and stores in a single transaction,
+    using the server's masked preview cache when content is omitted (or verifying content
+    against the token HMAC when content is provided).
     The unconfirmed legacy mode="submit" was removed (owner approval, 2026-12-06): it and a
     confirm without preview_token return PREVIEW_REQUIRED with zero writes.
     """
@@ -934,6 +1017,11 @@ def submit_session_log_service(
             "message": "mode는 preview 또는 confirm이어야 합니다.",
         }
     if normalized_mode == "preview":
+        if content is None:
+            return {
+                "error": "CONTENT_REQUIRED",
+                "message": '미리보기(mode="preview")에는 content가 필요합니다.',
+            }
         return preview_session_log_service(
             db,
             settings,
@@ -969,13 +1057,13 @@ def _submit_session_log(
     *,
     project_id: str,
     project_token: str,
-    content: str,
+    content: str | None,
     log_format: str,
     redact_terms: list[str] | None,
     preview_token: str | None,
 ) -> dict[str, Any]:
     # Early size bound before cleanup, token lookup, or parsing.
-    if len(content) > settings.private_log_max_chunk_chars:
+    if content is not None and len(content) > settings.private_log_max_chunk_chars:
         return {
             "error": "LOG_CHUNK_TOO_LARGE",
             "message": (
@@ -1001,22 +1089,28 @@ def _submit_session_log(
             "error": "PREVIEW_KEY_NOT_CONFIGURED",
             "message": "미리보기 서명 키가 환경에 설정되지 않았습니다.",
         }
-    fmt = log_format.strip()
-    if fmt not in _SUPPORTED_LOG_FORMATS:
-        return {
-            "error": "UNSUPPORTED_LOG_FORMAT",
-            "message": (
-                "지원하지 않는 로그 형식입니다. claude_code_jsonl 또는 plain_text만 허용됩니다."
-            ),
-        }
-    validated_terms, term_err = _validate_redact_terms(
-        redact_terms, max_terms=settings.private_redact_terms_max
-    )
-    if term_err is not None or validated_terms is None:
-        return {
-            "error": "INVALID_REDACT_TERMS",
-            "message": term_err or "잘못된 가릴 단어입니다.",
-        }
+
+    fmt: str | None = None
+    validated_terms: list[str] | None = None
+    if content is not None:
+        fmt = log_format.strip()
+        if fmt not in _SUPPORTED_LOG_FORMATS:
+            return {
+                "error": "UNSUPPORTED_LOG_FORMAT",
+                "message": (
+                    "지원하지 않는 로그 형식입니다. "
+                    "claude_code_jsonl 또는 plain_text만 허용됩니다."
+                ),
+            }
+        validated_terms, term_err = _validate_redact_terms(
+            redact_terms, max_terms=settings.private_redact_terms_max
+        )
+        if term_err is not None or validated_terms is None:
+            return {
+                "error": "INVALID_REDACT_TERMS",
+                "message": term_err or "잘못된 가릴 단어입니다.",
+            }
+
     now = datetime.now(UTC)
     jti, exp, token_err = _verify_preview_token(
         signing_key,
@@ -1043,13 +1137,14 @@ def _submit_session_log(
         used_at=now,
     )
     try:
-        return _store_prepared_log(
+        result = _store_prepared_log(
             db,
             settings,
             project_id=project_id,
             content=content,
-            log_format=fmt,
+            log_format=fmt or log_format,
             redact_terms=redact_terms,
+            jti=jti,
             token_use=token_use,
             now=now,
         )
@@ -1058,43 +1153,229 @@ def _submit_session_log(
         db.rollback()
         return dict(_PREVIEW_TOKEN_REUSED_ERROR)
 
+    if "error" not in result:
+        _pop_preview_cache(jti)
+    return result
+
+
+def _prepare_log_submission_from_cache(
+    db: Session,
+    settings: Settings,
+    *,
+    project_id: str,
+    cached: _CachedPreviewEntry,
+) -> tuple[
+    str,
+    str | None,
+    str,
+    int,
+    int,
+    int,
+    list[_PreparedMessage],
+    bool,
+    int,
+    dict[str, Any] | None,
+]:
+    """Re-apply current DB chunk/message/locator state to cached masked messages."""
+    existing_chunks = (
+        db.scalar(
+            select(func.count())
+            .select_from(Source)
+            .where(Source.project_id == project_id, Source.kind.in_(CONVERSATION_LOG_KINDS))
+        )
+        or 0
+    )
+    if existing_chunks >= settings.private_log_max_chunks:
+        return (
+            "",
+            None,
+            "",
+            0,
+            0,
+            0,
+            [],
+            False,
+            0,
+            {
+                "error": "MAX_CHUNKS_EXCEEDED",
+                "message": (
+                    f"프로젝트당 최대 로그 조각 수({settings.private_log_max_chunks}개)를 "
+                    "초과했습니다."
+                ),
+            },
+        )
+
+    chunk_num = existing_chunks + 1
+    external_id = f"session-{chunk_num}"
+    used_external_ids = set(
+        db.scalars(select(Source.external_id).where(Source.project_id == project_id)).all()
+    )
+    bump = chunk_num
+    while external_id in used_external_ids:
+        bump += 1
+        external_id = f"session-{bump}"
+
+    existing_msg_count = (
+        db.scalar(
+            select(func.count())
+            .select_from(Evidence)
+            .join(
+                Source,
+                (Evidence.project_id == Source.project_id) & (Evidence.source_id == Source.id),
+            )
+            .where(
+                Evidence.project_id == project_id,
+                Source.kind.in_(CONVERSATION_LOG_KINDS),
+            )
+        )
+        or 0
+    )
+    if (
+        external_id != cached.external_id
+        or existing_chunks != cached.existing_chunks
+        or existing_msg_count != cached.existing_msg_count
+    ):
+        return (
+            "",
+            None,
+            "",
+            0,
+            0,
+            0,
+            [],
+            False,
+            0,
+            {
+                "error": "PREVIEW_STALE",
+                "message": (
+                    "미리보기 뒤에 다른 로그 조각이 먼저 저장되어 이 미리보기를 그대로 저장할 수 "
+                    "없습니다. 미리보기를 다시 실행하거나 content를 함께 전송하세요."
+                ),
+            },
+        )
+    remaining_budget = max(0, settings.private_log_max_messages - existing_msg_count)
+    sliced = list(cached.messages[:remaining_budget])
+    truncated = cached.truncated or (len(sliced) < len(cached.messages))
+
+    seen_locators = set(
+        db.scalars(select(Evidence.locator).where(Evidence.project_id == project_id)).all()
+    )
+    messages: list[_PreparedMessage] = []
+    masked_count = 0
+    for msg in sliced:
+        locator = msg.locator
+        if locator in seen_locators:
+            locator = f"{locator}@{external_id}"
+            suffix = 2
+            while locator in seen_locators:
+                locator = f"{locator.rsplit('@', 1)[0]}@{external_id}.{suffix}"
+                suffix += 1
+        seen_locators.add(locator)
+        if msg.was_masked:
+            masked_count += 1
+        if locator == msg.locator:
+            messages.append(msg)
+        else:
+            messages.append(
+                _PreparedMessage(
+                    locator=locator,
+                    speaker_role=msg.speaker_role,
+                    safe_excerpt=msg.safe_excerpt,
+                    tool_names=list(msg.tool_names),
+                    was_masked=msg.was_masked,
+                )
+            )
+
+    return (
+        cached.source_kind,
+        cached.format_version,
+        external_id,
+        chunk_num,
+        existing_chunks,
+        existing_msg_count,
+        messages,
+        truncated,
+        masked_count,
+        None,
+    )
+
 
 def _store_prepared_log(
     db: Session,
     settings: Settings,
     *,
     project_id: str,
-    content: str,
+    content: str | None,
     log_format: str,
     redact_terms: list[str] | None,
+    jti: str,
     token_use: PreviewTokenUse,
     now: datetime,
 ) -> dict[str, Any]:
     """Record the token use and the masked Evidence in one transaction (all or nothing)."""
-    batch, _, err = _prepare_log_submission(
-        db,
-        settings,
-        project_id=project_id,
-        content=content,
-        log_format=log_format,
-        redact_terms=redact_terms,
-    )
-    if err is not None or batch is None:
-        return err or {"error": "LOG_SUBMIT_FAILED", "message": "로그 처리에 실패했습니다."}
+    if content is None:
+        cached = _get_preview_cache(jti, now_ts=int(now.timestamp()))
+        if cached is None or cached.project_id != project_id:
+            return {
+                "error": "PREVIEW_TOKEN_EXPIRED",
+                "message": (
+                    "미리보기 보관 정보가 만료되었거나 서버 재시작·상한 초과로 제거되었습니다. "
+                    "미리보기를 다시 실행하거나 content를 함께 전송하세요."
+                ),
+            }
+        (
+            source_kind,
+            format_version,
+            external_id,
+            chunk_num,
+            existing_chunks,
+            existing_msg_count,
+            messages,
+            truncated,
+            masked_count,
+            err,
+        ) = _prepare_log_submission_from_cache(
+            db,
+            settings,
+            project_id=project_id,
+            cached=cached,
+        )
+        if err is not None:
+            return err
+    else:
+        batch, _, err = _prepare_log_submission(
+            db,
+            settings,
+            project_id=project_id,
+            content=content,
+            log_format=log_format,
+            redact_terms=redact_terms,
+        )
+        if err is not None or batch is None:
+            return err or {"error": "LOG_SUBMIT_FAILED", "message": "로그 처리에 실패했습니다."}
+        source_kind = batch.source_kind
+        format_version = batch.parsed.format_version
+        external_id = batch.external_id
+        chunk_num = batch.chunk_num
+        existing_chunks = batch.existing_chunks
+        existing_msg_count = batch.existing_msg_count
+        messages = batch.messages
+        truncated = batch.truncated
+        masked_count = batch.masked_count
 
     # Drop expired token-use rows (a replay of them already fails the exp check), then mark
     # this token used in the same transaction as the stored excerpts.
     db.execute(delete(PreviewTokenUse).where(PreviewTokenUse.expires_at < now))
     db.add(token_use)
 
-    if not batch.messages:
+    if not messages:
         db.commit()
         return cap_tool_response(
             {
                 "project_id": project_id,
                 "stored_messages": 0,
-                "total_messages": batch.existing_msg_count,
-                "remaining_chunks": max(0, settings.private_log_max_chunks - batch.existing_chunks),
+                "total_messages": existing_msg_count,
+                "remaining_chunks": max(0, settings.private_log_max_chunks - existing_chunks),
                 "masked_count": 0,
                 "truncated": True,
                 "limits_notice": _CONFIRM_LIMITS_NOTICE,
@@ -1105,9 +1386,9 @@ def _store_prepared_log(
     src = Source(
         id=f"src-{secrets.token_hex(8)}",
         project_id=project_id,
-        kind=batch.source_kind,
-        external_id=batch.external_id,
-        version=batch.parsed.format_version,
+        kind=source_kind,
+        external_id=external_id,
+        version=format_version,
     )
     db.add(src)
     db.flush()
@@ -1120,7 +1401,7 @@ def _store_prepared_log(
         )
         or 0
     )
-    for offset, msg in enumerate(batch.messages, start=1):
+    for offset, msg in enumerate(messages, start=1):
         content_hash = hashlib.sha256(msg.safe_excerpt.encode("utf-8")).hexdigest()
         db.add(
             Evidence(
@@ -1141,11 +1422,11 @@ def _store_prepared_log(
         {
             "project_id": project_id,
             "source_id": src.id,
-            "stored_messages": len(batch.messages),
-            "total_messages": batch.existing_msg_count + len(batch.messages),
-            "remaining_chunks": max(0, settings.private_log_max_chunks - batch.chunk_num),
-            "masked_count": batch.masked_count,
-            "truncated": batch.truncated,
+            "stored_messages": len(messages),
+            "total_messages": existing_msg_count + len(messages),
+            "remaining_chunks": max(0, settings.private_log_max_chunks - chunk_num),
+            "masked_count": masked_count,
+            "truncated": truncated,
             "confirmed": True,
             "limits_notice": _CONFIRM_LIMITS_NOTICE,
         },
@@ -1171,6 +1452,7 @@ def delete_private_project_service(
         project_id, log_dir=settings.log_dir, repos_dir=settings.repos_dir
     )
     if deleted:
+        purge_preview_cache_for_project(project_id)
         _checkpoint_sqlite_wal(db, settings)
 
     return cap_tool_response(
@@ -1208,7 +1490,7 @@ def issue_local_preview_token(
             "message": term_err or "잘못된 가릴 단어입니다.",
         }
     now = datetime.now(UTC)
-    token, ttl = _issue_preview_token(
+    token, ttl, _, _ = _issue_preview_token(
         signing_key,
         project_id=proj.id,
         content=content,

@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
@@ -72,6 +73,14 @@ from app.services.log_parser import (
     normalize_speaker_role,
     parse_claude_code_jsonl,
     stored_excerpt_source_text,
+)
+from app.services.remote_bridge import (
+    RemoteBridgeError,
+    confirm_remote_session_logs,
+    create_remote_private_project,
+    get_remote_project_status,
+    import_remote_private_project,
+    preview_remote_session_logs,
 )
 from app.services.repo_context import resolve_crosscheck_repo_context
 from app.services.repo_registration import RepoRegistrationError, validate_repo_registration
@@ -206,6 +215,7 @@ def list_projects(
                 "baseline_commit": p.baseline_commit,
                 "allowed_scope": p.allowed_scope,
                 "latest_run_state": latest_run_by_project.get(p.id),
+                "visibility": p.visibility,
                 "available_capabilities": capabilities,
                 "missing_inputs": missing_inputs,
                 "consent": consent_state.model_dump(mode="json"),
@@ -960,3 +970,153 @@ def delete_learning_session(
     if not deleted:
         raise _api_error(404, "LEARNING_SESSION_NOT_FOUND", "학습 세션을 찾을 수 없습니다.")
     return {"deleted": True}
+
+
+class CreateRemotePrivateProjectBody(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    consent_to_store_masked_excerpts: bool = False
+    consent_to_builder_processing: bool = False
+    consent_to_third_party_llm: bool = False
+    repository_url: str | None = Field(default=None, max_length=500)
+
+
+class PreviewRemoteLogsBody(BaseModel):
+    raw_jsonl: str = Field(min_length=1)
+    log_format: Literal["claude_code_jsonl", "plain_text"] = "claude_code_jsonl"
+    redact_terms: list[str] = Field(default_factory=list)
+
+
+class ConfirmRemoteLogsBody(BaseModel):
+    raw_jsonl: str = Field(min_length=1)
+    preview_tokens: list[str] = Field(min_length=1)
+    log_format: Literal["claude_code_jsonl", "plain_text"] = "claude_code_jsonl"
+    redact_terms: list[str] = Field(default_factory=list)
+
+
+def _api_error_from_remote(exc: RemoteBridgeError) -> HTTPException:
+    detail: dict[str, Any] = {
+        "code": exc.code,
+        "message": mask_sensitive_text(exc.message),
+        "request_id": uuid.uuid4().hex[:12],
+    }
+    if exc.details:
+        detail["details"] = exc.details
+    return HTTPException(status_code=exc.status_code, detail=detail)
+
+
+def _require_project_token(project_token: str | None) -> str:
+    token = (project_token or "").strip()
+    if not token:
+        raise _api_error(401, "PROJECT_TOKEN_REQUIRED", "X-Project-Token 헤더가 필요합니다.")
+    return token
+
+
+def _remote_transport(request: Request) -> httpx.AsyncBaseTransport | None:
+    return getattr(request.app.state, "remote_mcp_transport", None)
+
+
+@router.post("/remote/private-projects", status_code=201)
+async def create_remote_project(
+    body: CreateRemotePrivateProjectBody,
+    request: Request,
+    cfg: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, Any]:
+    try:
+        return await create_remote_private_project(
+            cfg,
+            name=body.name,
+            consent_to_store_masked_excerpts=body.consent_to_store_masked_excerpts,
+            consent_to_builder_processing=body.consent_to_builder_processing,
+            consent_to_third_party_llm=body.consent_to_third_party_llm,
+            repository_url=body.repository_url,
+            transport=_remote_transport(request),
+        )
+    except RemoteBridgeError as exc:
+        raise _api_error_from_remote(exc) from exc
+
+
+@router.post("/remote/private-projects/{project_id}/preview")
+async def preview_remote_logs(
+    project_id: str,
+    body: PreviewRemoteLogsBody,
+    request: Request,
+    cfg: Annotated[Settings, Depends(get_settings)],
+    project_token: Annotated[str | None, Header(alias="X-Project-Token")] = None,
+) -> dict[str, Any]:
+    token = _require_project_token(project_token)
+    try:
+        return await preview_remote_session_logs(
+            cfg,
+            project_id=project_id,
+            project_token=token,
+            content=body.raw_jsonl,
+            log_format=body.log_format,
+            redact_terms=body.redact_terms,
+            transport=_remote_transport(request),
+        )
+    except RemoteBridgeError as exc:
+        raise _api_error_from_remote(exc) from exc
+
+
+@router.post("/remote/private-projects/{project_id}/confirm")
+async def confirm_remote_logs(
+    project_id: str,
+    body: ConfirmRemoteLogsBody,
+    request: Request,
+    cfg: Annotated[Settings, Depends(get_settings)],
+    project_token: Annotated[str | None, Header(alias="X-Project-Token")] = None,
+) -> dict[str, Any]:
+    token = _require_project_token(project_token)
+    try:
+        return await confirm_remote_session_logs(
+            cfg,
+            project_id=project_id,
+            project_token=token,
+            content=body.raw_jsonl,
+            preview_tokens=body.preview_tokens,
+            log_format=body.log_format,
+            redact_terms=body.redact_terms,
+            transport=_remote_transport(request),
+        )
+    except RemoteBridgeError as exc:
+        raise _api_error_from_remote(exc) from exc
+
+
+@router.get("/remote/private-projects/{project_id}/status")
+async def remote_project_status(
+    project_id: str,
+    request: Request,
+    cfg: Annotated[Settings, Depends(get_settings)],
+    project_token: Annotated[str | None, Header(alias="X-Project-Token")] = None,
+) -> dict[str, Any]:
+    token = _require_project_token(project_token)
+    try:
+        return await get_remote_project_status(
+            cfg,
+            project_id=project_id,
+            project_token=token,
+            transport=_remote_transport(request),
+        )
+    except RemoteBridgeError as exc:
+        raise _api_error_from_remote(exc) from exc
+
+
+@router.post("/remote/private-projects/{project_id}/import")
+async def import_remote_project(
+    project_id: str,
+    request: Request,
+    db: Annotated[Session, Depends(get_db_session)],
+    cfg: Annotated[Settings, Depends(get_settings)],
+    project_token: Annotated[str | None, Header(alias="X-Project-Token")] = None,
+) -> dict[str, Any]:
+    token = _require_project_token(project_token)
+    try:
+        return await import_remote_private_project(
+            cfg,
+            db,
+            project_id=project_id,
+            project_token=token,
+            transport=_remote_transport(request),
+        )
+    except RemoteBridgeError as exc:
+        raise _api_error_from_remote(exc) from exc

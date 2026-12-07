@@ -902,7 +902,14 @@ def verify_claim_service(
         if semantic_support_status == "CONFLICT" and semantic_reason:
             reasons.append(semantic_reason)
     else:
-        if semantic_support_status == "CONFLICT":
+        # A stored UNDETERMINED claim caps every re-check, INFERRED included (the branch below
+        # only covers quote-required statuses; before fix 1 the "충돌" match hid this).
+        stored_undetermined = (
+            claim_row is not None
+            and semantic_support_status == "UNSUPPORTED"
+            and claim_row.verification_status == "UNDETERMINED"
+        )
+        if semantic_support_status == "CONFLICT" or stored_undetermined:
             verdict = "DOWNGRADED"
             effective_status = "UNDETERMINED"
             if semantic_reason:

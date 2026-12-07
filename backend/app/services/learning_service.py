@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -153,6 +154,7 @@ _KOREAN_PARTICLES: tuple[str, ...] = (
     "까지",
     "부터",
     "하고",
+    "보다",
     "을",
     "를",
     "은",
@@ -172,6 +174,40 @@ def _strip_korean_particle(token: str) -> str:
     for particle in _KOREAN_PARTICLES:
         if token.endswith(particle) and len(token) - len(particle) >= 2:
             return token[: -len(particle)]
+    return token
+
+
+# Interview feedback quotes these tokens back ("빠진 키워드: …"), so a keyword must be a
+# concept, not a conjugated predicate, markup, a bare number or a filler word. Found on the demo
+# seed after TC-65 widened L5 to five decisions: '확인하겠습니다', '2번(완료한',
+# '커밋했습니다(`c071fbb', '##', '지금' (2026-12-07 review).
+_KEYWORD_SPLIT_RE = re.compile(r"[\s/:,·()\[\]{}\"'`~!?#*<>|=;]+")
+_PREDICATE_ENDINGS: tuple[str, ...] = (
+    "니다", "니까", "했다", "한다", "하다", "된다", "됐다", "였다", "었다", "았다", "겠다",
+    "해요", "어요", "아요", "세요", "했고", "하고요",
+)
+_ADNOMINAL_ENDINGS: tuple[str, ...] = ("하는", "되는", "한", "된", "할", "될")
+_NUMERIC_TOKEN_RE = re.compile(r"\d+[가-힣]?")
+_FILLER_WORDS = frozenset({
+    "지금", "이제", "가지", "일이", "이번", "다음", "먼저", "다시", "모두", "현재", "해당",
+    "그리고", "또한", "아래", "위의", "이후", "이전", "부분",
+})
+
+
+def _keyword_candidate(raw: str) -> str | None:
+    token = raw.strip(".")
+    if not token or token.endswith(_PREDICATE_ENDINGS):
+        return None
+    if _NUMERIC_TOKEN_RE.fullmatch(token) or not re.search(r"[A-Za-z가-힣]", token):
+        return None
+    for ending in _ADNOMINAL_ENDINGS:
+        stem = token[: -len(ending)]
+        if token.endswith(ending) and len(stem) >= 2 and re.fullmatch(r"[가-힣]+", token):
+            token = stem
+            break
+    token = _strip_korean_particle(token)
+    if len(token) < 2 or token in _FILLER_WORDS:
+        return None
     return token
 
 
@@ -196,11 +232,26 @@ def _extract_keywords(text: str, *, limit: int = 4) -> list[str]:
         "처리",
         "확인",
         "위해",
+        "반영",
+        "적용",
+        "진행",
+        "수행",
+        "제공",
+        "변경",
+        "수정",
+        "추가",
+        "생성",
+        "작성",
+        "유지",
+        "포함",
+        "설정",
+        "선택",
+        "추천",
     }
     tokens: list[str] = []
-    for raw in text.replace("/", " ").replace(":", " ").replace(",", " ").replace("·", " ").split():
-        cleaned = _strip_korean_particle(raw.strip(".,()[]{}\"'`~!?"))
-        if len(cleaned) >= 2 and cleaned.lower() not in stopwords and cleaned not in tokens:
+    for raw in _KEYWORD_SPLIT_RE.split(text):
+        cleaned = _keyword_candidate(raw)
+        if cleaned and cleaned.lower() not in stopwords and cleaned not in tokens:
             tokens.append(cleaned)
         if len(tokens) >= limit:
             break
@@ -252,15 +303,27 @@ def _emit_learning_trace(
 _RATIONALE_RELATIONS = frozenset({"alternative", "constraint"})
 
 
+def _distinct_alternative_count(dec: DecisionRecord) -> int:
+    """Count non-empty alternatives that differ from the decision text itself."""
+    decision_norm = " ".join(str(dec.decision or "").split()).casefold()
+    seen: set[str] = set()
+    for raw in dec.alternatives or []:
+        alt_norm = " ".join(str(raw).split()).casefold()
+        if alt_norm and alt_norm != decision_norm:
+            seen.add(alt_norm)
+    return len(seen)
+
+
 def _rank_decisions_with_grounding(
     db: Session, *, project_id: str, limit: int = 20
 ) -> tuple[list[DecisionRecord], dict[str, dict[str, Any]]]:
     """Return decisions ordered for L5 questions plus the evidence linked to each decision.
 
     Decisions with linked evidence come first (a trade-off question needs something to grade
-    against), keeping a deterministic id order inside each group (the old query had no ORDER BY).
-    For each decision the evidence of its linked events is collected with the rationale
-    (alternative/constraint) evidence first, in log order.
+    against), then earliest log order (Evidence.seq > 0), with a deterministic id tie-break.
+    Log order makes no claim about question quality; "more alternatives first" (D5 as first
+    approved) was dropped on 2026-12-08 because on the demo seed the 3-alternative decisions were
+    mis-extractions while the real trade-offs had one alternative (owner approval).
     """
     decisions = db.scalars(
         select(DecisionRecord)
@@ -269,7 +332,8 @@ def _rank_decisions_with_grounding(
         .limit(limit)
     ).all()
     grounding: dict[str, dict[str, Any]] = {
-        d.id: {"event_ids": [], "evidence_ids": [], "rationale_text": ""} for d in decisions
+        d.id: {"event_ids": [], "evidence_ids": [], "rationale_text": "", "min_seq": float("inf")}
+        for d in decisions
     }
     if not decisions:
         return [], grounding
@@ -280,6 +344,7 @@ def _rank_decisions_with_grounding(
             DecisionEvent.relation_type,
             Evidence.id,
             Evidence.safe_excerpt,
+            Evidence.seq,
         )
         .join(
             EventEvidence,
@@ -299,10 +364,12 @@ def _rank_decisions_with_grounding(
     ).all()
     rationale: dict[str, list[tuple[str, str]]] = {d.id: [] for d in decisions}
     other: dict[str, list[str]] = {d.id: [] for d in decisions}
-    for decision_id, event_id, relation, evidence_id, excerpt in rows:
+    for decision_id, event_id, relation, evidence_id, excerpt, seq in rows:
         g = grounding[decision_id]
         if event_id not in g["event_ids"]:
             g["event_ids"].append(event_id)
+        if seq is not None and int(seq) > 0:
+            g["min_seq"] = min(g["min_seq"], int(seq))
         if relation in _RATIONALE_RELATIONS:
             rationale[decision_id].append((evidence_id, excerpt or ""))
         else:
@@ -312,7 +379,14 @@ def _rank_decisions_with_grounding(
         ordered = [eid for eid, _ in rationale[d.id]] + other[d.id]
         g["evidence_ids"] = list(dict.fromkeys(ordered))
         g["rationale_text"] = " ".join(text for _, text in rationale[d.id][:2])
-    ranked = sorted(decisions, key=lambda d: 0 if grounding[d.id]["evidence_ids"] else 1)
+    ranked = sorted(
+        decisions,
+        key=lambda d: (
+            0 if grounding[d.id]["evidence_ids"] else 1,
+            grounding[d.id]["min_seq"],
+            d.id,
+        ),
+    )
     return ranked, grounding
 
 
@@ -511,8 +585,11 @@ def _build_question_candidates(
             }
         )
 
-    # L5: Decision tradeoff + bounded what_if (max 2 per decision)
-    for dec in decisions[:2]:
+    # L5: Decision tradeoff + bounded what_if (first 5 decisions in log order with a distinct
+    # alternative, D5 revised 2026-12-08)
+    # An alternative identical to the decision text is not an alternative (review follow-up).
+    l5_decisions = [dec for dec in decisions if _distinct_alternative_count(dec) > 0][:5]
+    for dec in l5_decisions:
         grounding = decision_grounding[dec.id]
         alts = [str(a).strip() for a in (dec.alternatives or []) if str(a).strip()]
         constraints = [str(c).strip() for c in (dec.constraints or []) if str(c).strip()]

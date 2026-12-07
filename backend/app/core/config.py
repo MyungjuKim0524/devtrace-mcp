@@ -94,6 +94,12 @@ class Settings(BaseSettings):
     local_api_key_min_length: int = Field(default=16, ge=16, le=128)
     mcp_api_key: str = Field(default="", repr=False)
     mcp_api_key_header: str = Field(default="X-API-Key")
+    remote_mcp_url: str = Field(
+        default="",
+        description="Remote contest MCP base URL for optional local-web bridge (TC-61)",
+    )
+    remote_mcp_api_key: str = Field(default="", repr=False)
+    remote_mcp_api_key_header: str = Field(default="X-API-Key")
     mcp_rate_limit_per_minute: int = Field(default=60, ge=1, le=10000)
     mcp_max_request_bytes: int = Field(default=65536, ge=256, le=10485760)
     # Builder platform delivers only the first 6,000 characters of a tool result (2026-12-05
@@ -189,7 +195,12 @@ class Settings(BaseSettings):
             raise ValueError("V1.0 API server must bind to 127.0.0.1 only (ADR-015).")
         return value
 
-    @field_validator("contest_host", "mcp_api_key_header", "local_api_key_header")
+    @field_validator(
+        "contest_host",
+        "mcp_api_key_header",
+        "local_api_key_header",
+        "remote_mcp_api_key_header",
+    )
     @classmethod
     def validate_non_blank_str(cls, value: str) -> str:
         """Reject empty or whitespace-only contest host / API key header names."""
@@ -198,7 +209,7 @@ class Settings(BaseSettings):
             raise ValueError("Setting must not be blank.")
         return stripped
 
-    @field_validator("mcp_api_key_header", "local_api_key_header")
+    @field_validator("mcp_api_key_header", "local_api_key_header", "remote_mcp_api_key_header")
     @classmethod
     def validate_auth_header_name(cls, value: str) -> str:
         """Require a real, non-reserved HTTP field name for credential headers."""
