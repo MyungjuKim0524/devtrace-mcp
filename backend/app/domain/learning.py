@@ -122,7 +122,8 @@ def compute_next_action_and_state(
     1st attempt -> CONCEPT_HINT
     2nd attempt (when < max_attempts) -> EVIDENCE_HINT
     3rd / max_attempts (or explicit explain) -> EXPLAIN_AND_REVERIFY (allows 1 re-verify)
-    After EXPLAIN_AND_REVERIFY (or > max_attempts) failure -> BUDGET_STOP
+    After EXPLAIN_AND_REVERIFY (or > max_attempts) failure -> next question (TC-68), or
+    BUDGET_STOP when it was the last question
     """
     if action == LearningAction.SKIP:
         if session_budget_exhausted:
@@ -173,10 +174,20 @@ def compute_next_action_and_state(
     if session_budget_exhausted:
         return effective_state, NextAction.BUDGET_STOP, SessionStatus.BUDGET_STOP
 
-    if prev_next_action == NextAction.EXPLAIN_AND_REVERIFY.value:
-        return effective_state, NextAction.BUDGET_STOP, SessionStatus.BUDGET_STOP
-
-    if attempt_no > max_attempts_per_question:
+    # The question's ladder is used up (explanation + one re-verify, or over the attempt cap).
+    # TC-68 (owner approval): leave this question as is and move to the next one; only the
+    # last question ends the session, so one hard question no longer blocks the others.
+    if (
+        prev_next_action == NextAction.EXPLAIN_AND_REVERIFY.value
+        or attempt_no > max_attempts_per_question
+    ):
+        if has_next_question:
+            nxt = (
+                NextAction.COUNTERFACTUAL
+                if next_question_scope == "what_if"
+                else NextAction.NEXT_QUESTION
+            )
+            return effective_state, nxt, SessionStatus.ACTIVE
         return effective_state, NextAction.BUDGET_STOP, SessionStatus.BUDGET_STOP
 
     if action == LearningAction.EXPLAIN or attempt_no >= max_attempts_per_question:

@@ -47,6 +47,13 @@ def _new_id() -> str:
     return uuid.uuid4().hex
 
 
+def _local_stamp(moment: datetime) -> str:
+    """Import time in this machine's zone with its UTC offset (TC-68: UTC was shown bare)."""
+    local = moment.astimezone()
+    offset = local.strftime("%z") or "+0000"
+    return f"{local:%Y-%m-%d %H:%M} (UTC{offset[:3]}:{offset[3:]})"
+
+
 def _dt(value: Any) -> datetime | None:
     if value is None:
         return None
@@ -93,7 +100,7 @@ def import_exported_project(
     imported_at = now or datetime.now(UTC)
     ids = _IdMap()
     project_id = _new_id()
-    name = f"{src['name']} · 빌더 분석 {imported_at:%Y-%m-%d %H:%M}"[:120]
+    name = f"{src['name']} · 빌더 분석 {_local_stamp(imported_at)}"[:120]
 
     try:
         db.add(

@@ -3129,7 +3129,7 @@
       "id": "s1-4d4ca24b9ee74027",
       "statement": "[결정] 휴식 시간 A안으로 결정",
       "verification_status": "UNDETERMINED",
-      "uncertainty_reason": "근거가 누락되었거나 문서·구현 간 충돌이 있습니다.",
+      "uncertainty_reason": "이 주장에 연결된 근거가 없어 판단을 보류합니다.",
       "decision_id": "s1-4143ce31c52a4e02",
       "claim_kind": "decision"
     },

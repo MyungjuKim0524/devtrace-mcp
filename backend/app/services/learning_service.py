@@ -211,6 +211,11 @@ def _keyword_candidate(raw: str) -> str | None:
     return token
 
 
+def _display_name(name: str) -> str:
+    """Project name without the local import stamp (" · 빌더 분석 <time>", TC-68)."""
+    return name.split(" · 빌더 분석")[0].strip() or name
+
+
 def _extract_keywords(text: str, *, limit: int = 4) -> list[str]:
     """Deterministically extract short non-trivial concept tokens from grounded text."""
     stopwords = {
@@ -472,7 +477,8 @@ def _build_question_candidates(
                 "level": "L1",
                 "scope": "service",
                 "question_text": (
-                    f"[{project.name}] 이 프로젝트가 해결하려는 핵심 문제와 주요 기능은 무엇인가요?"
+                    f"[{_display_name(project.name)}] 이 프로젝트가 해결하려는 핵심 문제와 "
+                    "주요 기능은 무엇인가요?"
                 ),
                 "grounding_snapshot": {
                     "evidence_ids": eids[:_MAX_EVIDENCE_PER_ANSWER],
@@ -615,9 +621,13 @@ def _build_question_candidates(
                 "question_key": _question_key(project.id, "L5", f"tradeoff:{dec.id}"),
                 "level": "L5",
                 "scope": "decision_tradeoff",
+                # TC-68: the decision text often ends in "결정" itself and the alternative
+                # slot can hold a comparison step rather than an option, so name both neutrally.
                 "question_text": (
-                    f"'{mask_sensitive_text(dec.decision[:80])}' 결정을 선택한 이유는 무엇이고, "
-                    f"'{mask_sensitive_text(alt_text[:100])}'와 비교한 트레이드오프는 무엇인가요?"
+                    f"기록된 결정: '{mask_sensitive_text(dec.decision[:80])}'. 이 방향을 택한 "
+                    "이유는 무엇일까요? 기록된 대안·비교 내용"
+                    f"('{mask_sensitive_text(alt_text[:100])}')과 견주면 무엇을 얻고 무엇을 "
+                    "포기했나요?"
                 ),
                 "grounding_snapshot": {
                     "evidence_ids": (grounding["evidence_ids"] or default_eids)[
@@ -959,32 +969,114 @@ def _evaluate_rule_coverage(
     return state, confirmed, missing, False, True
 
 
+_QUOTE_CHARS = 120
+
+
+_QUOTE_MIN_CHARS = 8  # same floor as a verify_claim support quote; drops replies like "응"
+
+
+def _record_quotes(
+    evidences: list[Evidence], *, keywords: list[str] | None = None, limit: int = 2
+) -> list[str]:
+    """Short masked excerpts of the grounding evidence: what the record itself says (C04).
+
+    Lines that contain the question's key points come first; one-word replies are skipped
+    (seed check: the first grounding excerpt of the demo decision was "응").
+    """
+    keys = [k for k in (keywords or []) if k]
+    lines: list[tuple[int, int, str]] = []
+    for order, ev in enumerate(evidences):
+        text = " ".join(mask_sensitive_text(ev.safe_excerpt or "").split())
+        if len(text) < _QUOTE_MIN_CHARS:
+            continue
+        hits = sum(1 for k in keys if k in text)
+        short = text if len(text) <= _QUOTE_CHARS else text[: _QUOTE_CHARS - 1] + "…"
+        lines.append((-hits, order, short))
+    if any(neg < 0 for neg, _, _ in lines):
+        # When some lines carry the key points, quote only those: a keyword-free line here was
+        # the decision's mis-linked problem text in the demo seed (O-31), not a reason.
+        lines = [line for line in lines if line[0] < 0]
+    return [text for _, _, text in sorted(lines)[:limit]]
+
+
 def _build_feedback_text(
     *,
     next_action: NextAction,
+    action: LearningAction,
+    final_state: LearningState,
+    scope: str,
     confirmed: list[str],
     missing: list[str],
-    files: list[str],
+    quotes: list[str],
+    constraint: str | None,
     llm_feedback: str | None = None,
 ) -> str:
+    """Server feedback for one learning step (TC-68 owner review, approval 1·2·3+[A]).
+
+    Each hint step is a question built only from stored grounding (masked excerpts, the
+    recorded constraint), so the learner sees what the record says and is asked to reason
+    about it; a skip or a move after a failed question never reads as a correct answer.
+    """
+    advancing = next_action in {NextAction.NEXT_QUESTION, NextAction.COUNTERFACTUAL}
+    where = (
+        "가정 변경 질문으로 넘어갑니다." if next_action == NextAction.COUNTERFACTUAL
+        else "다음 질문으로 넘어갑니다."
+    )
+    if action == LearningAction.SKIP:
+        if advancing:
+            return f"이 질문을 건너뛰었습니다(평가하지 않음). {where}"
+        if next_action == NextAction.SESSION_COMPLETE:
+            return "이 질문을 건너뛰었습니다(평가하지 않음). 세션의 모든 질문을 마쳤습니다."
     if llm_feedback and next_action not in {NextAction.BUDGET_STOP}:
         return mask_sensitive_text(llm_feedback)[:600]
+
+    gap = ", ".join(missing[:4]) if missing else "핵심 근거"
+    # A hint/explain request carries no answer, so "missing" is every key point; call them the
+    # record's key points instead of telling the learner they left out what they just said.
+    gap_label = "기록상 핵심 요소" if action in {LearningAction.HINT, LearningAction.EXPLAIN} else (
+        "빠진 부분"
+    )
+    record = " / ".join(f"“{q}”" for q in quotes)
+    succeeded = final_state == LearningState.EXPLAINABLE or (
+        scope == "what_if"
+        and final_state == LearningState.PARTIAL_UNDERSTANDING
+        and not missing
+    )
     if next_action == NextAction.CONCEPT_HINT:
-        hint_target = missing[0] if missing else "핵심 개념"
-        return f"개념 힌트: '{hint_target}'의 역할과 연결 관계를 중심으로 다시 설명해보세요."
-    if next_action == NextAction.EVIDENCE_HINT:
-        loc = files[0] if files else "관련 근거"
-        gap_hint = ", ".join(missing[:2]) or "세부 흐름"
-        return f"근거 힌트: '{loc}' 구현/기록을 떠올리며 빠진 부분({gap_hint})을 보완해보세요."
-    if next_action == NextAction.EXPLAIN_AND_REVERIFY:
-        covered = ", ".join(confirmed[:3]) if confirmed else "일부 요소"
-        gap = ", ".join(missing[:3]) if missing else "핵심 근거"
+        target = missing[0] if missing else "핵심 개념"
+        prefix = f"'{', '.join(confirmed[:2])}'까지는 기록과 맞습니다. " if confirmed else ""
         return (
-            f"핵심 설명: 확인된 부분은 [{covered}]이며, [{gap}]가 프로젝트 근거에 포함되어 "
-            "있습니다. 위 내용을 바탕으로 한 번 더 자신의 언어로 재설명해보세요."
+            f"{prefix}질문으로 좁혀 볼게요. 이 질문에서 '{target}'은(는) 어떤 역할을 하나요? "
+            "그것이 없다면 무엇이 달라질까요?"
         )
+    if next_action == NextAction.EVIDENCE_HINT:
+        if quotes:
+            return (
+                f"기록 한 줄을 보여 드릴게요: “{quotes[0]}”. 이 기록에 따르면 왜 그렇게 했다고 "
+                f"볼 수 있을까요? {gap_label}({gap})은 이 기록과 어떻게 이어지나요?"
+            )
+        return f"관련 기록을 떠올려 보세요. {gap_label}({gap})은 무엇과 이어지나요?"
+    if next_action == NextAction.EXPLAIN_AND_REVERIFY:
+        head = f"핵심 설명(기록 기준): {record}." if record else "핵심 설명(기록 기준):"
+        if missing:
+            head += f" 기록상 핵심 요소는 {gap}입니다."
+        if constraint:
+            ask = (
+                f" 생각해 볼 질문: 기록된 제약 '{constraint}'이(가) 없었다면 같은 선택을 "
+                "했을까요? 이 기록을 바탕으로 자신의 말로 다시 설명해 주세요."
+            )
+        else:
+            ask = (
+                " 생각해 볼 질문: 이 기록이 말하는 이유가 없었다면 결과는 어떻게 달라졌을까요? "
+                "자신의 말로 다시 설명해 주세요."
+            )
+        return (head + ask)[:700]
+    if advancing and not succeeded:
+        core = f" 기록의 핵심: {record.split(' / ')[0]}." if record else ""
+        return f"이 질문은 '학습 필요'로 남기고 {where}{core} 나중에 다시 도전해 보세요."
     if next_action == NextAction.BUDGET_STOP:
-        return "학습 시도 또는 예산 상한에 도달하여 세션을 종료합니다."
+        core = f" 기록의 핵심: {record.split(' / ')[0]}." if record else ""
+        return f"학습 시도 또는 예산 상한에 도달하여 세션을 종료합니다.{core}"
     if next_action == NextAction.COUNTERFACTUAL:
         return (
             "잘 설명했습니다. 이어서 가정 변경(counterfactual) 질문으로 응용력을 확인해보겠습니다."
@@ -1299,11 +1391,21 @@ def submit_learning_answer_service(
         }
         for ev in fetched_evidences[:_MAX_EVIDENCE_PER_ANSWER]
     ]
+    constraint: str | None = None
+    if snapshot.get("decision_id"):
+        dec_row = db.get(DecisionRecord, str(snapshot["decision_id"]))
+        if dec_row is not None and dec_row.project_id == project.id:
+            recorded = [str(c).strip() for c in (dec_row.constraints or []) if str(c).strip()]
+            constraint = mask_sensitive_text(recorded[0])[:100] if recorded else None
     feedback_text = _build_feedback_text(
         next_action=next_action,
+        action=parsed_action,
+        final_state=final_state,
+        scope=question.scope,
         confirmed=confirmed,
         missing=missing,
-        files=list(snapshot.get("files", [])),
+        quotes=_record_quotes(fetched_evidences, keywords=expected_points),
+        constraint=constraint,
         llm_feedback=llm_feedback,
     )
 

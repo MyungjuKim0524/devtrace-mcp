@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.v1 import router as v1_router
 from app.core.config import Settings, get_settings, is_placeholder_secret
+from app.db.migrations import ensure_schema_at_head
 from app.db.session import create_db_engine, create_session_factory
 from app.services.contest_private_logs import cleanup_expired_private_projects
 from app.services.demo_seed import load_demo_seed_into_db
@@ -93,6 +94,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         resolved_settings.db_url,
         secure_delete=(resolved_settings.profile == "contest"),
     )
+    if resolved_settings.profile == "local":
+        # TC-68: an outdated local DB made the first import fail with an unhandled 500.
+        ensure_schema_at_head(engine)
     session_factory = create_session_factory(engine)
 
     mcp_server = (

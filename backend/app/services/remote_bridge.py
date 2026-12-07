@@ -19,6 +19,7 @@ from typing import Any
 import httpx
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, is_placeholder_secret
@@ -469,6 +470,15 @@ async def import_remote_private_project(
             "IMPORT_INTEGRITY_ERROR",
             mask_sensitive_text(str(exc)),
             status_code=400,
+        ) from exc
+    except SQLAlchemyError as exc:
+        # TC-68: never surface SQL text or row values; the import already rolled back.
+        _logger.warning("Local import DB write failed: %s", type(exc).__name__)
+        raise RemoteBridgeError(
+            "LOCAL_DB_ERROR",
+            "로컬 DB에 가져온 결과를 쓰지 못했습니다(변경 없음). DB 파일을 백업한 뒤 "
+            "backend 폴더에서 `alembic upgrade head`로 스키마를 최신으로 맞추고 다시 시도하세요.",
+            status_code=500,
         ) from exc
 
     return {
