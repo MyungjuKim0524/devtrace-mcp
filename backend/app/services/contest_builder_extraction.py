@@ -67,6 +67,8 @@ _EXTRACTION_RUBRIC = (
     "target_decision_event_id 또는 target_decision_locator"
     "(같은 배치는 client_ref/target_decision_ref)로 항상 명시합니다"
     "(target_link_quote는 선택, 미명시 시 연결 상태 UNDETERMINED 또는 미연결). "
+    "결정 뒤 사용자의 테스트 실행·재실행 요청은 REQUEST가 아니라 VERIFY(요약에 '요청')로 "
+    "제출하고 빠뜨리지 않습니다. "
     "조사 목표·기존 주장·결정 정보는 블라인드 원칙(S5)으로 제공하지 않습니다."
 )
 
@@ -248,7 +250,11 @@ def _git_crosscheck_fields(*, repo_ready: bool, repo_link_status: str) -> tuple[
         )
     if repo_link_status == "FAILED":
         return "UNAVAILABLE", "연결된 저장소 복제에 실패하여 로그 기반 결과만 반환했습니다."
-    return "NOT_LINKED", None
+    return (
+        "NOT_LINKED",
+        "저장소를 연결하지 않아 Git 교차 확인을 하지 않았습니다(오류 아님). "
+        "결과는 대화 로그만으로 판정했습니다.",
+    )
 
 
 def _replace_unreviewed_summary_claims(db: Session, *, project_id: str) -> None:

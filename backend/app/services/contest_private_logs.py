@@ -66,6 +66,22 @@ _PRIVATE_LOG_NOTICE = (
 )
 _SUPPORTED_LOG_FORMATS = {"claude_code_jsonl", "plain_text"}
 
+# Step 2 (2026-12-07): the builder agent read the budget fields as pending work ("남은 처리 단위
+# 19개") and preview_truncated as a cut response. These notices state what the fields mean.
+_PREVIEW_LIMITS_NOTICE = (
+    "preview_truncated=true는 미리보기에 앞쪽 일부 메시지만 보여 줬다는 뜻이며 이 응답이 "
+    "잘린 것이 아닙니다(응답이 잘리면 최상위에 truncated=true가 붙습니다). "
+    "message_budget_truncated=true는 메시지 수 한도 때문에 일부(또는 0건)만 저장 대상이 "
+    "된다는 뜻입니다. "
+    "remaining_chunks·remaining_messages는 이 프로젝트에 더 올릴 수 있는 남은 업로드 한도이며 "
+    "처리할 작업이 남았다는 뜻이 아닙니다."
+)
+_CONFIRM_LIMITS_NOTICE = (
+    "truncated는 메시지 수 한도 때문에 일부(또는 0건)만 저장됐는지를 뜻하며 이 응답이 잘린 "
+    "것이 아닙니다. "
+    "remaining_chunks는 더 올릴 수 있는 남은 업로드 한도이며 처리할 작업이 아닙니다."
+)
+
 
 def _checkpoint_sqlite_wal(db: Session, settings: Settings) -> None:
     if settings.profile != "contest" or not settings.db_url.startswith("sqlite"):
@@ -880,6 +896,7 @@ def _preview_session_log(
                 "remaining_chunks": max(0, settings.private_log_max_chunks - batch.chunk_num),
                 "remaining_messages": max(0, batch.remaining_budget - len(batch.messages)),
             },
+            "limits_notice": _PREVIEW_LIMITS_NOTICE,
             "processing_disclosure": _build_processing_disclosure(settings, proj),
             "preview_token": token,
             "expires_in_seconds": ttl,
@@ -1080,6 +1097,7 @@ def _store_prepared_log(
                 "remaining_chunks": max(0, settings.private_log_max_chunks - batch.existing_chunks),
                 "masked_count": 0,
                 "truncated": True,
+                "limits_notice": _CONFIRM_LIMITS_NOTICE,
             },
             max_chars=settings.mcp_max_response_chars,
         )
@@ -1129,6 +1147,7 @@ def _store_prepared_log(
             "masked_count": batch.masked_count,
             "truncated": batch.truncated,
             "confirmed": True,
+            "limits_notice": _CONFIRM_LIMITS_NOTICE,
         },
         max_chars=settings.mcp_max_response_chars,
     )

@@ -928,7 +928,14 @@ def resolve_private_repo_link_status(
     repo_root: Path | None,
 ) -> str:
     """Return NONE, CONNECTED, PENDING, RUNNING, or FAILED for a private project's repo link."""
-    if project.source_type != "private_log" or not project.repository_ref:
+    # A private project created without repository_url stores the placeholder
+    # "private://session-logs" (see capabilities.py). It is "no repository", not a failed
+    # link; treating it as FAILED made finalize report a clone failure (step 2, 2026-12-07).
+    if (
+        project.source_type != "private_log"
+        or not project.repository_ref
+        or project.repository_ref.startswith("private://")
+    ):
         return "NONE"
     if (
         repo_root is not None

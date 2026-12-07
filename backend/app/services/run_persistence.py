@@ -1012,6 +1012,8 @@ _TEST_RUNNER_RE = re.compile(
 _TEST_COUNT_LINE_RE = re.compile(r"^\d+\s+(?:passed|failed|errors?|skipped|xfailed)\b")
 _TEST_FAIL_RE = re.compile(r"\b[1-9]\d*\s+failed\b")
 _TEST_PASS_RE = re.compile(r"\b[1-9]\d*\s+passed\b")
+# Vitest / Jest per-test summary line ("Test Files ..." counts files and is not used).
+_JS_TESTS_SUMMARY_RE = re.compile(r"^Tests:?\s+(\d+\s+(?:passed|failed)\b.*)$")
 
 
 def _extract_diff_hunk_range(diff_text: str) -> str:
@@ -1149,8 +1151,12 @@ def _classify_test_verification(
             prefix, sep, result = line.partition(":")
             if sep and _TEST_RUNNER_RE.match(prefix):
                 line = result.strip()
+            js_summary = _JS_TESTS_SUMMARY_RE.match(line)
             if _TEST_COUNT_LINE_RE.match(line):
                 result_lines.append(line)
+            elif js_summary:
+                # Vitest "Tests  1 failed | 6 passed (7)", Jest "Tests: 1 failed, 6 passed, 7 total"
+                result_lines.append(js_summary.group(1))
             elif line.startswith(("FAILED ", "FAIL ")):
                 failed_ids.append(eid)
                 break
