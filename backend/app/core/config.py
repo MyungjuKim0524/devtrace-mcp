@@ -187,6 +187,12 @@ class Settings(BaseSettings):
     learning_answer_max_chars: int = Field(default=4000, ge=100, le=16000)
     learning_session_retention_hours: int = Field(default=168, ge=1, le=720)
 
+    @property
+    def mcp_auth_configured(self) -> bool:
+        """True when DEVTRACE_MCP_API_KEY is a usable key (length floor, no template value)."""
+        key = self.mcp_api_key.strip()
+        return bool(key) and len(key) >= _MIN_MCP_API_KEY_LENGTH and not is_placeholder_secret(key)
+
     @field_validator("host")
     @classmethod
     def validate_local_bind_only(cls, value: str) -> str:
@@ -233,16 +239,15 @@ class Settings(BaseSettings):
                     BUILDER_SAFE_RESPONSE_CHARS,
                 )
                 self.mcp_max_response_chars = BUILDER_SAFE_RESPONSE_CHARS
-            mcp_key = self.mcp_api_key.strip()
-            # Public endpoint: same floor as the local key (16 chars, no template values).
-            if (
-                not mcp_key
-                or len(mcp_key) < _MIN_MCP_API_KEY_LENGTH
-                or is_placeholder_secret(mcp_key)
-            ):
-                raise ValueError(
-                    "contest profile requires a non-placeholder DEVTRACE_MCP_API_KEY "
-                    f"of at least {_MIN_MCP_API_KEY_LENGTH} characters."
+            # ADR-033: a missing or weak key no longer stops the process. The hosting platform's
+            # automatic review starts the container before secrets exist and expects
+            # initialize/tools/list to answer, so the server starts fail-closed instead:
+            # every request that needs the key is refused (503) until a valid key is injected.
+            if not self.mcp_auth_configured:
+                _config_logger.warning(
+                    "DEVTRACE_MCP_API_KEY is missing or too weak (need at least %d characters, "
+                    "no template value); tool calls are refused until a valid key is set.",
+                    _MIN_MCP_API_KEY_LENGTH,
                 )
         if self.profile == "local":
             local_key = self.local_api_key.strip()

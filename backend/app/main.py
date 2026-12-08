@@ -22,7 +22,11 @@ from app.db.session import create_db_engine, create_session_factory
 from app.services.contest_private_logs import cleanup_expired_private_projects
 from app.services.demo_seed import load_demo_seed_into_db
 from app.services.learning_service import cleanup_expired_learning_sessions
-from app.tools.contest_mcp_common import SlidingWindowRateLimiter, verify_api_key_header
+from app.tools.contest_mcp_common import (
+    SlidingWindowRateLimiter,
+    is_public_mcp_request,
+    verify_api_key_header,
+)
 from app.tools.contest_mcp_server import create_contest_mcp_server
 
 _logger = logging.getLogger("devtrace.contest")
@@ -68,12 +72,13 @@ def _is_allowed_local_origin(
     return origin in allowed
 
 
+_ANON_RATE_LIMIT_PER_MINUTE = 60
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Build FastAPI app for local (V1.0 API) or contest (Streamable HTTP MCP) profile."""
     resolved_settings = settings or get_settings()
 
-    if resolved_settings.profile == "contest" and not resolved_settings.mcp_api_key.strip():
-        raise ValueError("contest profile requires a non-empty DEVTRACE_MCP_API_KEY.")
     if resolved_settings.profile == "local":
         local_key_val = resolved_settings.local_api_key.strip()
         if (
@@ -179,6 +184,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Exception:
             _logger.warning("Startup expired learning session cleanup skipped.")
         rate_limiter = SlidingWindowRateLimiter(resolved_settings.mcp_rate_limit_per_minute)
+        # ADR-033: key-less public methods share one small global budget.
+        anon_limiter = SlidingWindowRateLimiter(
+            min(resolved_settings.mcp_rate_limit_per_minute, _ANON_RATE_LIMIT_PER_MINUTE)
+        )
+        auth_ready = resolved_settings.mcp_auth_configured
         max_bytes = resolved_settings.mcp_max_request_bytes
         header_name = resolved_settings.mcp_api_key_header
         expected_key = resolved_settings.mcp_api_key
@@ -228,17 +238,60 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return await call_next(request)
 
             provided_key = request.headers.get(header_name)
-            if (
-                provided_key is None
-                or len(provided_key) > 512
-                or not verify_api_key_header(provided_key, expected_key)
-            ):
+            key_ok = (
+                auth_ready
+                and provided_key is not None
+                and len(provided_key) <= 512
+                and verify_api_key_header(provided_key, expected_key)
+            )
+            if not key_ok:
+                # ADR-033: initialize / tools/list answer without the key; everything else
+                # (including tools/call) needs it. Without a configured key: fail closed (503).
                 if cl_int is not None and cl_int > max_bytes:
                     return JSONResponse(
                         status_code=413,
                         content={
                             "error": "PAYLOAD_TOO_LARGE",
                             "message": "Request body exceeds max_request_bytes.",
+                        },
+                    )
+                public_ok = False
+                if request.method == "POST" and request.url.path == "/mcp":
+                    anon_chunks: list[bytes] = []
+                    anon_total = 0
+                    async for chunk in request.stream():
+                        anon_total += len(chunk)
+                        if anon_total > max_bytes:
+                            return JSONResponse(
+                                status_code=413,
+                                content={
+                                    "error": "PAYLOAD_TOO_LARGE",
+                                    "message": "Request body exceeds max_request_bytes.",
+                                },
+                            )
+                        anon_chunks.append(chunk)
+                    anon_body = b"".join(anon_chunks)
+                    public_ok = is_public_mcp_request(anon_body)
+                    if public_ok:
+                        anon_allowed, anon_retry = anon_limiter.check_and_record("anonymous")
+                        if not anon_allowed:
+                            return JSONResponse(
+                                status_code=429,
+                                content={
+                                    "error": "RATE_LIMIT_EXCEEDED",
+                                    "message": "Rate limit exceeded.",
+                                    "retry_after_seconds": anon_retry,
+                                },
+                                headers={"Retry-After": str(anon_retry)},
+                            )
+                        request._body = anon_body  # noqa: SLF001
+                        return await call_next(request)
+                if not auth_ready:
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": "AUTH_NOT_CONFIGURED",
+                            "message": "Server API key is not configured; tool calls are disabled.",
                         },
                     )
                 return JSONResponse(

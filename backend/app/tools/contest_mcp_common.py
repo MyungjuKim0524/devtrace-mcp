@@ -23,6 +23,24 @@ def verify_api_key_header(provided: str | None, expected: str) -> bool:
     return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
+# ADR-033: JSON-RPC methods answered without the API key so the hosting platform's automatic
+# review (and any MCP client) can connect and read the tool list. Tool execution (`tools/call`)
+# and everything else still require the key.
+PUBLIC_MCP_METHODS = frozenset({"initialize", "notifications/initialized", "ping", "tools/list"})
+
+
+def is_public_mcp_request(body: bytes) -> bool:
+    """True only for a single JSON-RPC message whose method is in PUBLIC_MCP_METHODS."""
+    try:
+        message = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(message, dict):
+        return False  # batches and scalars are never public
+    method = message.get("method")
+    return isinstance(method, str) and method in PUBLIC_MCP_METHODS
+
+
 class SlidingWindowRateLimiter:
     """In-memory per-key sliding-window rate limiter (keyed by SHA-256 hash)."""
 
