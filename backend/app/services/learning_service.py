@@ -170,6 +170,9 @@ _KOREAN_PARTICLES: tuple[str, ...] = (
 )
 
 
+_NOUN_FINAL_UNLIKELY_PARTICLES: tuple[str, ...] = ("에서", "에게", "에", "를")
+
+
 def _strip_korean_particle(token: str) -> str:
     for particle in _KOREAN_PARTICLES:
         if token.endswith(particle) and len(token) - len(particle) >= 2:
@@ -205,6 +208,12 @@ def _keyword_candidate(raw: str) -> str | None:
         if token.endswith(ending) and len(stem) >= 2 and re.fullmatch(r"[가-힣]+", token):
             token = stem
             break
+    for particle in _NOUN_FINAL_UNLIKELY_PARTICLES:
+        # TC-68 S1: a one-syllable noun plus 에/에서/에게/를 ("앱에") cannot be stripped safely
+        # (the general rule keeps a stem of 2+ syllables so 차이·결과·속도 stay whole) and was
+        # demanded literally. These particles almost never end a noun, so drop the token.
+        if token.endswith(particle) and len(token) - len(particle) < 2:
+            return None
     token = _strip_korean_particle(token)
     # TC-68 F6: check numbers again after the particle is gone ("40개와" -> "40개").
     if len(token) < 2 or token in _FILLER_WORDS or _NUMERIC_TOKEN_RE.fullmatch(token):
@@ -730,13 +739,16 @@ def _build_question_candidates(
 
 def _compute_allowed_next_tools(session_status: str, *, has_repo: bool) -> list[str]:
     """Return server-owned allowlist of next tools for this learning session state."""
+    # TC-68 S2: read-only record lookups the prompt uses to compare an answer with the
+    # decision record; they cannot move the session or change a label.
+    record_tools = ["get_evidence", "get_decision_trace", "search_evidence"]
     if session_status != SessionStatus.ACTIVE.value:
-        return ["get_learning_session", "delete_learning_session", "get_evidence"]
+        return ["get_learning_session", "delete_learning_session", *record_tools]
     tools = [
         "answer_learning_question",
         "get_learning_session",
         "delete_learning_session",
-        "get_evidence",
+        *record_tools,
     ]
     if has_repo:
         tools.append("read_repo_file")
