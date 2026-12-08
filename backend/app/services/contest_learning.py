@@ -38,6 +38,7 @@ from app.services.learning_service import (
     LearningLLMFailureError,
     LearningNotFoundError,
     LearningValidationError,
+    QuestionNotClosedError,
     QuestionNotCurrentError,
     SessionClosedError,
     create_learning_session_service,
@@ -176,6 +177,8 @@ def answer_learning_question_contest(
         return _error("SESSION_CLOSED", str(exc))
     except QuestionNotCurrentError as exc:
         return _error("QUESTION_NOT_CURRENT", str(exc))
+    except QuestionNotClosedError as exc:
+        return _error("QUESTION_NOT_CLOSED", str(exc))
     except LearningLLMFailureError as exc:
         return _error(exc.code, exc.message)
     return cap_tool_response(result, max_chars=settings.mcp_max_response_chars)

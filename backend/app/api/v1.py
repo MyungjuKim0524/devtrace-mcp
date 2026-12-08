@@ -59,11 +59,13 @@ from app.services.learning_service import (
     LearningLLMFailureError,
     LearningNotFoundError,
     LearningValidationError,
+    QuestionNotClosedError,
     QuestionNotCurrentError,
     SessionClosedError,
     create_learning_session_service,
     delete_learning_session_service,
     get_learning_session_service,
+    get_record_answer_service,
     submit_learning_answer_service,
 )
 from app.services.llm_factory import LLMProjectContext, build_llm_client
@@ -934,6 +936,8 @@ def submit_learning_answer(
         raise _api_error(409, "SESSION_CLOSED", str(exc)) from exc
     except QuestionNotCurrentError as exc:
         raise _api_error(409, "QUESTION_NOT_CURRENT", str(exc)) from exc
+    except QuestionNotClosedError as exc:
+        raise _api_error(409, "QUESTION_NOT_CLOSED", str(exc)) from exc
     except LearningLLMFailureError as exc:
         raise _api_error(503, exc.code, exc.message) from exc
 
@@ -954,6 +958,24 @@ def get_learning_session(
         )
     except LearningNotFoundError as exc:
         raise _api_error(404, exc.code, exc.message) from exc
+
+
+@router.get("/projects/{project_id}/learning-sessions/{session_id}/questions/{question_id}/record")
+def get_learning_record_answer(
+    project_id: str,
+    session_id: str,
+    question_id: str,
+    db: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Record-based reference for a finished question (TC-68 P3, read-only review)."""
+    try:
+        return get_record_answer_service(
+            db, project_id=project_id, session_id=session_id, question_id=question_id
+        )
+    except LearningNotFoundError as exc:
+        raise _api_error(404, exc.code, exc.message) from exc
+    except QuestionNotClosedError as exc:
+        raise _api_error(409, "QUESTION_NOT_CLOSED", str(exc)) from exc
 
 
 @router.delete("/projects/{project_id}/learning-sessions/{session_id}")

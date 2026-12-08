@@ -476,9 +476,10 @@ def create_contest_mcp_server(
     ) -> dict[str, Any]:
         """학습 질문에 대한 사용자 답변을 서버가 근거와 대조해 평가하고 다음 단계를 정합니다.
 
-        action: answer(답변) | hint(힌트 요청) | explain(설명 요청) | skip(건너뛰기).
+        action: answer(답변) | hint(힌트 요청) | explain(설명 요청) | skip(건너뛰기) |
+        review(이미 지나간 질문에 다시 답하기 — 현재 질문은 그대로, 질문당 2회).
         응답의 next_action(CONCEPT_HINT·EVIDENCE_HINT·EXPLAIN_AND_REVERIFY·NEXT_QUESTION·
-        COUNTERFACTUAL·BUDGET_STOP·SESSION_COMPLETE)과 feedback을 그대로 전달하고,
+        COUNTERFACTUAL·BUDGET_STOP·SESSION_COMPLETE·REVIEW_DONE)과 feedback을 그대로 전달하고,
         next_question_id 질문으로 이어갑니다(null이면 세션 종료). 같은 답변을 다시 보낼 때는
         같은 idempotency_key를 쓰면 시도 횟수가 늘지 않습니다. 서버가 안내한 현재 질문에만
         답할 수 있고(다르면 QUESTION_NOT_CURRENT), expected_attempt_version에 그 질문의 현재

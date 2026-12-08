@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -959,7 +959,11 @@ def _evaluate_rule_coverage(
         return LearningState.NEEDS_LEARNING, confirmed, missing, False, False
 
     if expected_points and len(confirmed) == len(expected_points):
-        return LearningState.EXPLAINABLE, confirmed, [], False, False
+        # TC-68 (owner approval P2): naming every key point is not an explanation — an answer
+        # that only strings hinted keywords together reached EXPLAINABLE. Rules cap at
+        # PARTIAL_UNDERSTANDING (all points mentioned) and stay LLM-eligible, so only a model
+        # judgement can grant EXPLAINABLE.
+        return LearningState.PARTIAL_UNDERSTANDING, confirmed, [], False, True
 
     if not confirmed and len(normalized) < 30:
         return LearningState.NEEDS_LEARNING, [], missing, False, False
@@ -999,6 +1003,96 @@ def _record_quotes(
     return [text for _, _, text in sorted(lines)[:limit]]
 
 
+_RECORD_NOTICE = (
+    "기록이 말하는 내용입니다. 정답 판정이 아니며, 결정 이유가 기록에 없으면 인용에도 나오지 "
+    "않습니다."
+)
+_CLOSING_ACTIONS = {
+    NextAction.NEXT_QUESTION,
+    NextAction.COUNTERFACTUAL,
+    NextAction.SESSION_COMPLETE,
+    NextAction.BUDGET_STOP,
+}
+_RECORD_ACTIONS = _CLOSING_ACTIONS | {NextAction.REVIEW_DONE}
+_MAX_REVIEWS_PER_QUESTION = 2
+
+
+def build_record_answer(db: Session, project_id: str, question: LearningQuestion) -> dict[str, Any]:
+    """What the record says for a question, revealed once the question is closed (TC-68 P2).
+
+    Only stored, masked material: the decision's text, alternatives and constraints, and up to
+    three grounding excerpts ranked by the question's key points. Nothing is generated.
+    """
+    snap = question.grounding_snapshot_json or {}
+    eids = [str(e) for e in snap.get("evidence_ids", [])][:_MAX_EVIDENCE_PER_ANSWER]
+    evs = (
+        list(
+            db.scalars(
+                select(Evidence).where(Evidence.project_id == project_id, Evidence.id.in_(eids))
+            )
+        )
+        if eids
+        else []
+    )
+    evs.sort(key=lambda ev: eids.index(ev.id))
+    keys = [str(p) for p in snap.get("expected_points", [])]
+    quotes: list[dict[str, str]] = []
+    for text in _record_quotes(evs, keywords=keys, limit=3):
+        src = next(
+            (ev for ev in evs if text.rstrip("…") in " ".join((ev.safe_excerpt or "").split())),
+            None,
+        )
+        quotes.append({"evidence_id": src.id if src else "", "excerpt": text})
+    decision = alternatives = constraints = None
+    if snap.get("decision_id"):
+        dec = db.get(DecisionRecord, str(snap["decision_id"]))
+        if dec is not None and dec.project_id == project_id:
+            decision = mask_sensitive_text(dec.decision)[:200]
+            alternatives = [mask_sensitive_text(str(a))[:150] for a in (dec.alternatives or [])][:3]
+            constraints = [mask_sensitive_text(str(c))[:150] for c in (dec.constraints or [])][:3]
+    return {
+        "question_id": question.id,
+        "decision": decision,
+        "alternatives": alternatives or [],
+        "constraints": constraints or [],
+        "quotes": quotes,
+        "notice": _RECORD_NOTICE,
+    }
+
+
+class QuestionNotClosedError(RuntimeError):
+    """The record answer of a question is revealed only after the learner has worked on it."""
+
+
+def get_record_answer_service(
+    db: Session, *, project_id: str, session_id: str, question_id: str
+) -> dict[str, Any]:
+    """Read-only review of a finished question (local SCR-04, TC-68 P3).
+
+    A question counts as finished when it has at least one attempt and is no longer the
+    current question (or the session has ended). Unseen questions stay hidden, so the screen
+    cannot be used to read answers before trying.
+    """
+    session = _get_live_session(db, project_id=project_id, session_id=session_id)
+    question = db.scalar(
+        select(LearningQuestion).where(
+            LearningQuestion.session_id == session.id, LearningQuestion.id == question_id
+        )
+    )
+    if question is None:
+        raise LearningNotFoundError("LEARNING_QUESTION_NOT_FOUND", "학습 질문을 찾을 수 없습니다.")
+    attempted = db.scalar(
+        select(LearningAttempt.id).where(
+            LearningAttempt.session_id == session.id, LearningAttempt.question_id == question.id
+        ).limit(1)
+    )
+    current = (session.states_json or {}).get("current_question_id")
+    ended = session.status != SessionStatus.ACTIVE.value
+    if attempted is None or (question.id == current and not ended):
+        raise QuestionNotClosedError("아직 끝나지 않은 질문의 기록 답안은 볼 수 없습니다.")
+    return build_record_answer(db, project_id, question)
+
+
 def _build_feedback_text(
     *,
     next_action: NextAction,
@@ -1017,6 +1111,17 @@ def _build_feedback_text(
     recorded constraint), so the learner sees what the record says and is asked to reason
     about it; a skip or a move after a failed question never reads as a correct answer.
     """
+    if next_action == NextAction.REVIEW_DONE:
+        if final_state == LearningState.EXPLAINABLE:
+            verdict = "기록과 대조한 평가에서 설명이 확인됐습니다."
+        elif final_state == LearningState.PARTIAL_UNDERSTANDING and not missing:
+            verdict = (
+                "핵심 요소를 모두 언급했습니다(규칙 대조 — 설명이 맞는지까지는 판정하지 않습니다)."
+            )
+        else:
+            gap_now = ", ".join(missing[:4]) if missing else "핵심 근거"
+            verdict = f"아직 빠진 요소가 있습니다({gap_now}). 함께 보내는 기록과 비교해 보세요."
+        return f"복습 답변: {verdict} 진행 중인 질문은 그대로입니다."
     advancing = next_action in {NextAction.NEXT_QUESTION, NextAction.COUNTERFACTUAL}
     where = (
         "가정 변경 질문으로 넘어갑니다." if next_action == NextAction.COUNTERFACTUAL
@@ -1037,11 +1142,12 @@ def _build_feedback_text(
         "빠진 부분"
     )
     record = " / ".join(f"“{q}”" for q in quotes)
-    succeeded = final_state == LearningState.EXPLAINABLE or (
-        scope == "what_if"
-        and final_state == LearningState.PARTIAL_UNDERSTANDING
+    covered = (
+        final_state == LearningState.PARTIAL_UNDERSTANDING
         and not missing
+        and action == LearningAction.ANSWER
     )
+    succeeded = final_state == LearningState.EXPLAINABLE or covered
     if next_action == NextAction.CONCEPT_HINT:
         target = missing[0] if missing else "핵심 개념"
         prefix = f"'{', '.join(confirmed[:2])}'까지는 기록과 맞습니다. " if confirmed else ""
@@ -1077,12 +1183,16 @@ def _build_feedback_text(
     if next_action == NextAction.BUDGET_STOP:
         core = f" 기록의 핵심: {record.split(' / ')[0]}." if record else ""
         return f"학습 시도 또는 예산 상한에 도달하여 세션을 종료합니다.{core}"
-    if next_action == NextAction.COUNTERFACTUAL:
+    if covered and final_state != LearningState.EXPLAINABLE:
+        tail = where if advancing else "세션의 모든 질문을 마쳤습니다."
         return (
-            "잘 설명했습니다. 이어서 가정 변경(counterfactual) 질문으로 응용력을 확인해보겠습니다."
+            "핵심 요소를 모두 언급했습니다(규칙 대조 — 설명이 맞는지까지는 판정하지 않습니다). "
+            f"함께 보내는 기록과 자신의 설명을 비교해 보세요. {tail}"
         )
+    if next_action == NextAction.COUNTERFACTUAL:
+        return "기록과 대조한 평가에서 설명이 확인됐습니다. 이어서 가정 변경 질문으로 넘어갑니다."
     if next_action == NextAction.NEXT_QUESTION:
-        return "핵심 근거와 일치하게 설명했습니다. 다음 질문으로 넘어갑니다."
+        return "기록과 대조한 평가에서 설명이 확인됐습니다. 다음 질문으로 넘어갑니다."
     return "세션의 모든 질문을 완료했습니다."
 
 
@@ -1113,7 +1223,7 @@ def submit_learning_answer_service(
         parsed_action = LearningAction(action.strip().lower())
     except ValueError as exc:
         raise LearningValidationError(
-            "action은 answer, hint, explain, skip 중 하나여야 합니다."
+            "action은 answer, hint, explain, skip, review 중 하나여야 합니다."
         ) from exc
 
     if len(answer) > settings.learning_answer_max_chars:
@@ -1169,19 +1279,41 @@ def submit_learning_answer_service(
                 raise IdempotencyConflictError(
                     "동일한 idempotency_key로 다른 질문 또는 답변을 제출할 수 없습니다."
                 )
-            return _attempt_replay(existing, session, has_repo=has_repo)
+            return _attempt_replay(existing, session, has_repo=has_repo, db=db, question=question)
 
     # 4. Session & question budget check + attempt_version binding
-    if session.status != SessionStatus.ACTIVE.value:
-        raise SessionClosedError("이미 종료된 학습 세션입니다.")
-
-    # Harness binding: only the question the server handed out may be answered. Without this
-    # a host could jump to any question (e.g. a what_if) and steer the session itself.
+    is_review = parsed_action == LearningAction.REVIEW
     current_qid = (session.states_json or {}).get("current_question_id")
-    if current_qid and question.id != current_qid:
-        raise QuestionNotCurrentError(
-            "현재 학습 질문이 아닙니다. 서버가 안내한 질문(next_question_id)에 답하세요."
+    if is_review:
+        # TC-68 review answer: only a question the learner already worked on and left (or any
+        # attempted question once the session ended); it never moves the session, so it cannot
+        # be used to jump ahead or steer the session.
+        session_ended = session.status != SessionStatus.ACTIVE.value
+        if question.attempt_count == 0 or (question.id == current_qid and not session_ended):
+            raise QuestionNotClosedError(
+                "복습 답변은 이미 풀고 지나간 질문에만 할 수 있습니다. 현재 질문은 그대로 답하세요."
+            )
+        review_count = db.scalar(
+            select(func.count(LearningAttempt.id)).where(
+                LearningAttempt.session_id == session.id,
+                LearningAttempt.question_id == question.id,
+                LearningAttempt.action == LearningAction.REVIEW.value,
+            )
         )
+        if int(review_count or 0) >= _MAX_REVIEWS_PER_QUESTION:
+            raise LearningValidationError(
+                f"복습 답변은 질문마다 {_MAX_REVIEWS_PER_QUESTION}회까지 할 수 있습니다."
+            )
+    else:
+        if session.status != SessionStatus.ACTIVE.value:
+            raise SessionClosedError("이미 종료된 학습 세션입니다.")
+
+        # Harness binding: only the question the server handed out may be answered. Without
+        # this a host could jump to any question (e.g. a what_if) and steer the session itself.
+        if current_qid and question.id != current_qid:
+            raise QuestionNotCurrentError(
+                "현재 학습 질문이 아닙니다. 서버가 안내한 질문(next_question_id)에 답하세요."
+            )
 
     if expected_attempt_version is not None and expected_attempt_version != question.attempt_count:
         raise IdempotencyConflictError("질문 시도 버전(attempt_version)이 일치하지 않습니다.")
@@ -1195,7 +1327,7 @@ def submit_learning_answer_service(
     max_ctx_chars = int(budgets.get("max_context_chars", settings.learning_context_max_chars))
     max_ctx_tokens = int(budgets.get("max_context_tokens", settings.learning_context_max_tokens))
 
-    if question.attempt_count >= max_attempts + 1:
+    if not is_review and question.attempt_count >= max_attempts + 1:
         raise SessionClosedError("이 질문의 최대 시도 횟수를 초과했습니다.")
 
     next_attempt_no = question.attempt_count + 1
@@ -1369,19 +1501,28 @@ def submit_learning_answer_service(
     session_budget_exhausted = (
         uncertain and llm_allowed and llm_calls_used >= max_llm_calls and not llm_used
     )
-    final_state, next_action, session_status = compute_next_action_and_state(
-        scope=question.scope,
-        action=parsed_action,
-        evaluated_state=eval_state,
-        attempt_no=next_attempt_no,
-        max_attempts_per_question=max_attempts,
-        prev_next_action=prev_next_action,
-        has_next_question=next_q is not None,
-        next_question_scope=next_q.scope if next_q is not None else None,
-        session_budget_exhausted=session_budget_exhausted,
-        missing_points=missing,
-        contradiction_detected=contradiction_detected,
-    )
+    if is_review:
+        # Graded like an answer (same rule cap / optional model), without the hint ladder and
+        # without moving the session: the current question and session status stay as they are.
+        final_state = eval_state
+        if question.scope == "what_if" and final_state == LearningState.EXPLAINABLE:
+            final_state = LearningState.PARTIAL_UNDERSTANDING
+        next_action = NextAction.REVIEW_DONE
+        session_status = SessionStatus(session.status)
+    else:
+        final_state, next_action, session_status = compute_next_action_and_state(
+            scope=question.scope,
+            action=parsed_action,
+            evaluated_state=eval_state,
+            attempt_no=next_attempt_no,
+            max_attempts_per_question=max_attempts,
+            prev_next_action=prev_next_action,
+            has_next_question=next_q is not None,
+            next_question_scope=next_q.scope if next_q is not None else None,
+            session_budget_exhausted=session_budget_exhausted,
+            missing_points=missing,
+            contradiction_detected=contradiction_detected,
+        )
 
     evidence_refs = [
         {
@@ -1436,7 +1577,10 @@ def submit_learning_answer_service(
         final_state = LearningState(question.status)
         attempt_row.assessment = final_state.value
 
-    question.status = final_state.value
+    if parsed_action == LearningAction.SKIP and question.status != LearningState.UNASSESSED.value:
+        pass  # TC-68: a skip is not an assessment; keep the label the last answer earned
+    else:
+        question.status = final_state.value
     question.attempt_count = next_attempt_no
 
     budgets["llm_calls_used"] = llm_calls_used
@@ -1462,9 +1606,12 @@ def submit_learning_answer_service(
             )
         ).all()
         states["overall"] = compute_overall_session_state([(sc, st) for sc, st in all_q_pairs])
-        if session_status != SessionStatus.ACTIVE:
-            next_question_id: str | None = None
-            termination_reason: str | None = (
+        if is_review:
+            next_question_id: str | None = current_qid
+            termination_reason: str | None = states.get("termination_reason")
+        elif session_status != SessionStatus.ACTIVE:
+            next_question_id = None
+            termination_reason = (
                 "budget_stop"
                 if next_action == NextAction.BUDGET_STOP
                 else "all_questions_completed"
@@ -1505,7 +1652,9 @@ def submit_learning_answer_service(
                 and stored.answer_digest == answer_digest
                 and stored.action == parsed_action.value
             ):
-                return _attempt_replay(stored, session, has_repo=has_repo)
+                return _attempt_replay(
+                    stored, session, has_repo=has_repo, db=db, question=question
+                )
         raise IdempotencyConflictError("중복 요청 또는 시도 번호 충돌이 발생했습니다.") from exc
 
     trace_status = (
@@ -1556,11 +1705,21 @@ def submit_learning_answer_service(
         "llm_used": llm_used,
         "idempotent_reused": False,
         "budgets": session.budgets_json,
+        "record_answer": (
+            build_record_answer(db, project.id, question)
+            if next_action in _RECORD_ACTIONS
+            else None
+        ),
     }
 
 
 def _attempt_replay(
-    attempt: LearningAttempt, session: LearningSession, *, has_repo: bool = False
+    attempt: LearningAttempt,
+    session: LearningSession,
+    *,
+    has_repo: bool = False,
+    db: Session | None = None,
+    question: LearningQuestion | None = None,
 ) -> dict[str, Any]:
     """Stored result for an idempotent replay (0 new attempts, 0 LLM calls)."""
     return {
@@ -1581,6 +1740,13 @@ def _attempt_replay(
         "llm_used": attempt.llm_used,
         "idempotent_reused": True,
         "budgets": session.budgets_json,
+        "record_answer": (
+            build_record_answer(db, session.project_id, question)
+            if db is not None
+            and question is not None
+            and attempt.next_action in {a.value for a in _RECORD_ACTIONS}
+            else None
+        ),
     }
 
 

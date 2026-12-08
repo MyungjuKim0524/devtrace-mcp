@@ -24,6 +24,8 @@ class LearningAction(StrEnum):
     HINT = "hint"
     EXPLAIN = "explain"
     SKIP = "skip"
+    # TC-68 (owner approval): answer a finished question again; progress is not changed.
+    REVIEW = "review"
 
 
 class NextAction(StrEnum):
@@ -36,6 +38,7 @@ class NextAction(StrEnum):
     COUNTERFACTUAL = "COUNTERFACTUAL"
     BUDGET_STOP = "BUDGET_STOP"
     SESSION_COMPLETE = "SESSION_COMPLETE"
+    REVIEW_DONE = "REVIEW_DONE"  # a review answer was graded; the current question is unchanged
 
 
 class SessionStatus(StrEnum):
@@ -153,10 +156,10 @@ def compute_next_action_and_state(
             return effective_state, nxt, SessionStatus.ACTIVE
         return effective_state, NextAction.SESSION_COMPLETE, SessionStatus.COMPLETED
 
-    # Success path for what_if: sound reasoning without missing/contradiction
+    # Covered path: every key point mentioned without contradiction (what_if reasoning, or a
+    # rule-only answer that may not claim EXPLAINABLE — TC-68 P2). Move on; label stays PARTIAL.
     if (
-        scope == "what_if"
-        and effective_state == LearningState.PARTIAL_UNDERSTANDING
+        effective_state == LearningState.PARTIAL_UNDERSTANDING
         and not missing_points
         and not contradiction_detected
         and action == LearningAction.ANSWER
