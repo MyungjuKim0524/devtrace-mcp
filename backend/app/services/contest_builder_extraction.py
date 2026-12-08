@@ -6,6 +6,7 @@ import hashlib
 import json
 import secrets
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -379,6 +380,7 @@ def get_log_window_service(
     project_token: str | None = None,
     cursor: str | None = None,
     limit: int | None = None,
+    prepare_response: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Issue the next unanalyzed blind log window for builder-side extraction (TC-34 S2/S5)."""
     proj = resolve_accessible_project(db, project_id, project_token)
@@ -487,27 +489,27 @@ def get_log_window_service(
         return {"error": "INVALID_CURSOR", "message": str(exc)}
 
     # S5 Blind guarantee: never include project goal, existing claims, decisions, or events.
-    response = cap_tool_response(
-        {
-            "project_id": project_id,
-            "window_id": win_row.id,
-            "status": win_row.status,
-            "rubric_version": win_row.rubric_version,
-            "extraction_rubric": _EXTRACTION_RUBRIC,
-            "tool_call_marker_note": TOOL_CALL_MARKER_NOTE,
-            "attempts": win_row.attempts,
-            "max_attempts": settings.builder_window_max_attempts,
-            "remaining_windows": remaining_windows,
-            "total_messages_in_window": len(items),
-            # offset/has_more let cap_tool_response compute the right next_cursor when it has
-            # to drop trailing items to fit the builder's 6,000-char limit (pages >= 2).
-            "offset": page["offset"],
-            "has_more": page["has_more"],
-            "items": page["items"],
-            "next_cursor": page["next_cursor"],
-        },
-        max_chars=settings.mcp_max_response_chars,
-    )
+    response = {
+        "project_id": project_id,
+        "window_id": win_row.id,
+        "status": win_row.status,
+        "rubric_version": win_row.rubric_version,
+        "extraction_rubric": _EXTRACTION_RUBRIC,
+        "tool_call_marker_note": TOOL_CALL_MARKER_NOTE,
+        "attempts": win_row.attempts,
+        "max_attempts": settings.builder_window_max_attempts,
+        "remaining_windows": remaining_windows,
+        "total_messages_in_window": len(items),
+        # offset/has_more let cap_tool_response compute the right next_cursor when it has
+        # to drop trailing items to fit the builder's 6,000-char limit (pages >= 2).
+        "offset": page["offset"],
+        "has_more": page["has_more"],
+        "items": page["items"],
+        "next_cursor": page["next_cursor"],
+    }
+    if prepare_response is not None:
+        response = prepare_response(response)
+    response = cap_tool_response(response, max_chars=settings.mcp_max_response_chars)
     # ADR-027: remember only what actually reached the client (after the response cap).
     delivered = response.get("items")
     if isinstance(delivered, list):

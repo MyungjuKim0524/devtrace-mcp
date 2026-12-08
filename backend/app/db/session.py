@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 from sqlalchemy import Engine, create_engine, event
@@ -23,6 +24,9 @@ def create_db_engine(db_url: str, *, secure_delete: bool = False) -> Engine:
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON;")
             cursor.execute("PRAGMA journal_mode=WAL;")
+            if sys.platform == "win32":
+                # Cascading deletes can fail when SQLite cannot open its system temp path.
+                cursor.execute("PRAGMA temp_store=MEMORY;")
             if secure_delete:
                 cursor.execute("PRAGMA secure_delete=ON;")
             cursor.close()

@@ -5,11 +5,13 @@ from __future__ import annotations
 import re
 from typing import Any
 
-_MASK_TOKEN_RE = re.compile(r"\[(?:MASKED|REDACTED)(?:[:_][A-Za-z0-9_]+)?\]")
+from app.security.injection_guard import neutralize_text_only
+
+_MASK_TOKEN_RE = re.compile(r"\[(?:MASKED|REDACTED)(?:[:_][A-Za-z0-9_]+)?\]|\[제거됨\]")
 
 
 def normalize_quote_text(text: str) -> str:
-    """Collapse whitespace runs for deterministic quote comparison."""
+    """Collapse whitespace runs without changing the quoted wording."""
     return " ".join((text or "").split())
 
 
@@ -46,7 +48,8 @@ def check_quote_in_excerpt(
             "reason": "QUOTE_TOO_LONG",
         }
     norm_excerpt = normalize_quote_text(stored_excerpt)
-    if norm_quote in norm_excerpt:
+    shown_excerpt = normalize_quote_text(neutralize_text_only(stored_excerpt))
+    if norm_quote in norm_excerpt or norm_quote in shown_excerpt:
         return {
             "evidence_id": evidence_id,
             "matched": True,

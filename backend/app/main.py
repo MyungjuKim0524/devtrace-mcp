@@ -191,7 +191,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         auth_ready = resolved_settings.mcp_auth_configured
         max_bytes = resolved_settings.mcp_max_request_bytes
         header_name = resolved_settings.mcp_api_key_header
-        expected_key = resolved_settings.mcp_api_key
+        expected_key = resolved_settings.mcp_api_key.strip()
 
         @app.middleware("http")
         async def contest_mcp_guard(
@@ -224,7 +224,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         status_code=400,
                         content={"error": "INVALID_CONTENT_LENGTH", "message": "Invalid header."},
                     )
-                cl_int = int(cl_raw)
+                # Clamp before parsing to handle arbitrarily long decimal headers safely.
+                digits = cl_raw.lstrip("0") or "0"
+                cl_int = int(digits) if len(digits) <= len(str(max_bytes)) else max_bytes + 1
 
             if request.url.path == "/api/v1/health" and request.method == "GET":
                 if cl_int is not None and cl_int > max_bytes:

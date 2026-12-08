@@ -51,6 +51,7 @@ from app.domain.source_kinds import (
     source_independence_group,
 )
 from app.domain.verification_status import normalize_verification_status
+from app.security.injection_guard import neutralize_text_only
 from app.security.masking import mask_sensitive_text
 from app.security.project_token import verify_project_token
 from app.services.event_ordering import order_events_by_log_seq
@@ -827,9 +828,10 @@ def verify_claim_service(
             snapshot_matches = not claim_row.created_run_id or (
                 run_row is not None and run_row.baseline_commit == proj.baseline_commit
             )
-            statement_matches = (
-                normalize_quote_text(statement) == normalize_quote_text(claim_row.statement)
-            )
+            statement_matches = normalize_quote_text(statement) in {
+                normalize_quote_text(claim_row.statement),
+                normalize_quote_text(neutralize_text_only(claim_row.statement)),
+            }
             evidence_matches = (
                 bool(support_ev_ids)
                 and set(ref_res.verified_evidence_ids) == support_ev_ids

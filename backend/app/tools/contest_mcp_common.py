@@ -33,7 +33,7 @@ def is_public_mcp_request(body: bytes) -> bool:
     """True only for a single JSON-RPC message whose method is in PUBLIC_MCP_METHODS."""
     try:
         message = json.loads(body)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         return False
     if not isinstance(message, dict):
         return False  # batches and scalars are never public
@@ -212,18 +212,19 @@ def cap_tool_response(payload: dict[str, Any], *, max_chars: int = 16000) -> dic
     # 1) If paginated list envelope, pop trailing items until it fits.
     if isinstance(capped.get("items"), list):
         items = list(capped["items"])
+        original_count = len(items)
         offset = int(capped.get("offset", 0)) if isinstance(capped.get("offset"), int) else 0
         def _page(kept: list[Any]) -> dict[str, Any]:
             # Measure with the has_more/next_cursor that will actually be sent; checking
             # without them let a borderline page overflow and fall through to the error
             # fallback, losing every item (found in TC-21 review).
             page = {**capped, "items": kept}
-            if kept:
+            if len(kept) < original_count:
                 page["has_more"] = True
                 page["next_cursor"] = encode_cursor(offset + len(kept))
             return page
 
-        while items and _json_len(_page(items)) > max_chars:
+        while len(items) > 1 and _json_len(_page(items)) > max_chars:
             items.pop()
         capped = _page(items)
         if _json_len(capped) <= max_chars:

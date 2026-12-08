@@ -29,7 +29,7 @@ COPY backend/app /app/backend/app
 COPY contest_seed/ /app/contest_seed/
 
 RUN mkdir -p /app/runtime_data/logs /app/runtime_data/repos \
-    && chown -R user:user /app
+    && chown -R user:user /app/runtime_data
 
 USER user
 

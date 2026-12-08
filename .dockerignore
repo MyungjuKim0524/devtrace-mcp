@@ -36,3 +36,25 @@ docs/
 Thumbs.db
 .idea/
 .vscode/
+
+# Build context contains only image inputs and the optional reviewed seed.
+*
+!Dockerfile
+!.dockerignore
+!backend/
+backend/*
+!backend/requirements.lock
+!backend/pyproject.toml
+!backend/alembic.ini
+!backend/alembic/
+!backend/app/
+!contest_seed/
+contest_seed/*
+!contest_seed/README.md
+!contest_seed/demo_seed.json
+**/__pycache__/
+**/*.pyc
+**/.env
+**/.env.*
+**/*.pem
+**/*.key

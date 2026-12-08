@@ -21,7 +21,8 @@ def run_migrations(db_url: str) -> None:
             db_file.parent.mkdir(parents=True, exist_ok=True)
     cfg = Config(str(REPO_ROOT / "backend" / "alembic.ini"))
     cfg.set_main_option("script_location", str(REPO_ROOT / "backend" / "alembic"))
-    cfg.set_main_option("sqlalchemy.url", db_url)
+    # Alembic's ConfigParser interpolates percent signs, including URL-encoded credentials.
+    cfg.set_main_option("sqlalchemy.url", db_url.replace("%", "%%"))
     command.upgrade(cfg, "head")
 
 
