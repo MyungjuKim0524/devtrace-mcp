@@ -206,7 +206,8 @@ def _keyword_candidate(raw: str) -> str | None:
             token = stem
             break
     token = _strip_korean_particle(token)
-    if len(token) < 2 or token in _FILLER_WORDS:
+    # TC-68 F6: check numbers again after the particle is gone ("40개와" -> "40개").
+    if len(token) < 2 or token in _FILLER_WORDS or _NUMERIC_TOKEN_RE.fullmatch(token):
         return None
     return token
 
@@ -252,6 +253,13 @@ def _extract_keywords(text: str, *, limit: int = 4) -> list[str]:
         "설정",
         "선택",
         "추천",
+        # TC-68: event summaries start with the actor and tool wording ("사용자가 …",
+        # "AI가 편집 도구 호출로 …"); a learner explaining the work would not say these.
+        "사용자",
+        "ai",
+        "도구",
+        "호출",
+        "편집",
     }
     tokens: list[str] = []
     for raw in _KEYWORD_SPLIT_RE.split(text):
@@ -403,12 +411,32 @@ def _build_question_candidates(
     target_level: str | None,
 ) -> list[dict[str, Any]]:
     """Build deterministic L1-L5 question specs from existing DB/disk state (zero clone/LLM)."""
+    # TC-68 F1: read all events (bounded) and order by log position before choosing; reading an
+    # unordered first 30 dropped the earliest request once a project had more than 30 events.
     events = db.scalars(
-        select(DevelopmentEvent).where(DevelopmentEvent.project_id == project.id).limit(30)
+        select(DevelopmentEvent)
+        .where(DevelopmentEvent.project_id == project.id)
+        .limit(_MAX_EVENTS_FOR_QUESTIONS)
     ).all()
-    ordered_events = order_events_by_log_seq(db, project_id=project.id, events=events)[:10]
+    all_ordered = order_events_by_log_seq(db, project_id=project.id, events=events)
+    ordered_events = all_ordered[:10]
 
-    event_ids = [ev.id for ev in ordered_events]
+    def _first(actions: set[str]) -> DevelopmentEvent | None:
+        return next((ev for ev in all_ordered if ev.action in actions), None)
+
+    # F2: the overview question is about what the user set out to build -> first request.
+    request_ev = _first({"REQUEST"})
+    overview_ev = request_ev or (all_ordered[0] if all_ordered else None)
+    # F4/F5: one event per stage of the recorded work, in log order.
+    impl_ev = _first({"IMPLEMENT"})
+    verify_ev = _first({"VERIFY"})
+    stage_events = [
+        ev for ev in (request_ev, _first({"DECIDE", "REVISE"}), impl_ev, verify_ev) if ev
+    ]
+    impl_pair = [ev for ev in (impl_ev, verify_ev) if ev]
+
+    chosen = [*ordered_events, *stage_events, *([overview_ev] if overview_ev else [])]
+    event_ids = list(dict.fromkeys(ev.id for ev in chosen))
     event_ev_map: dict[str, list[str]] = {}
     if event_ids:
         links = db.execute(
@@ -456,8 +484,8 @@ def _build_question_candidates(
     candidates: list[dict[str, Any]] = []
 
     # L1: Service purpose / overview
-    if ordered_events or local_files or evidences:
-        ev_sample = ordered_events[0] if ordered_events else None
+    if overview_ev or local_files or evidences:
+        ev_sample = overview_ev
         eids = (event_ev_map.get(ev_sample.id, []) if ev_sample else []) or default_eids[:3]
         files = [ev_by_id[eid].locator for eid in eids if eid in ev_by_id] or local_files[:3]
         # Expected points come from readable grounded text (event summary, evidence excerpts,
@@ -491,8 +519,9 @@ def _build_question_candidates(
             }
         )
 
-    # L2: Architecture / components
-    if local_files or len(evidences) >= 2:
+    # L2: Architecture / components — only with a repository tree. TC-68 F3: from conversation
+    # excerpts alone the question had no answer in the record (it quoted the L1 request).
+    if local_files:
         files = local_files[:5] or [e.locator for e in evidences[:5]]
         if local_files:
             expected = _extract_keywords(" ".join(local_files[:3]), limit=3) or ["아키텍처"]
@@ -523,9 +552,10 @@ def _build_question_candidates(
             }
         )
 
-    # L3: Workflow / request flow
-    if ordered_events:
-        flow_events = ordered_events[:3]
+    # L3: Recorded work flow (TC-68 F4: the record holds request -> decision -> implementation
+    # -> verification events, not a code data flow, so the question asks about that).
+    if stage_events or ordered_events:
+        flow_events = stage_events or ordered_events[:3]
         eids: list[str] = []
         for fev in flow_events:
             for eid in event_ev_map.get(fev.id, []):
@@ -533,16 +563,25 @@ def _build_question_candidates(
                     eids.append(eid)
         if not eids:
             eids = default_eids[:3]
-        flow_text = " ".join(fev.summary for fev in flow_events)
-        expected = _extract_keywords(flow_text, limit=4) or ["흐름"]
+        # TC-68: one key point per stage so the flow question is graded on the flow itself
+        # (the combined text yielded only request words).
+        expected = []
+        for fev in flow_events:
+            for kw in _extract_keywords(fev.summary, limit=4):
+                if kw not in expected:
+                    expected.append(kw)
+                    break
+        expected = expected[:4] or _extract_keywords(
+            " ".join(fev.summary for fev in flow_events), limit=4
+        ) or ["흐름"]
         candidates.append(
             {
                 "question_key": _question_key(project.id, "L3", "workflow_sequence"),
                 "level": "L3",
                 "scope": "workflow",
                 "question_text": (
-                    "핵심 요청이나 데이터가 입력부터 저장·응답까지 어떤 단계로 흐르는지 "
-                    "설명해보세요."
+                    "기록된 작업은 어떤 순서로 진행됐나요? 요청에서 결정·구현·검증까지 단계별로 "
+                    "설명해 보세요."
                 ),
                 "grounding_snapshot": {
                     "evidence_ids": eids[:_MAX_EVIDENCE_PER_ANSWER],
@@ -559,15 +598,28 @@ def _build_question_candidates(
             }
         )
 
-    # L4: Implementation
-    impl_events = [ev for ev in ordered_events if ev.action in {"IMPLEMENT", "VERIFY"}]
-    if impl_events or evidences:
-        target_ev = (
-            impl_events[0] if impl_events else (ordered_events[0] if ordered_events else None)
+    # L4: Implementation. TC-68 F5: with recorded implementation/verification events ask about
+    # those; the code-level wording is kept only for a repository without such events.
+    if impl_pair or (local_files and evidences):
+        target_ev = impl_pair[0] if impl_pair else None
+        eids = []
+        for iev in impl_pair:
+            for eid in event_ev_map.get(iev.id, []):
+                if eid not in eids and len(eids) < _MAX_EVIDENCE_PER_ANSWER:
+                    eids.append(eid)
+        eids = eids or default_eids[:3]
+        summary_src = (
+            " ".join(iev.summary for iev in impl_pair)
+            if impl_pair
+            else (evidences[0].safe_excerpt or "")
         )
-        eids = (event_ev_map.get(target_ev.id, []) if target_ev else []) or default_eids[:3]
-        summary_src = target_ev.summary if target_ev else (evidences[0].safe_excerpt or "")
         expected = _extract_keywords(summary_src, limit=3) or ["검증"]
+        l4_text = (
+            "기록된 핵심 구현은 무엇이었고, 어떻게 검증했나요? 테스트나 확인 결과를 포함해 "
+            "설명해 보세요."
+            if impl_pair
+            else "핵심 구현과 예외·검증 처리는 코드에서 어떻게 동작하나요?"
+        )
         candidates.append(
             {
                 "question_key": _question_key(
@@ -575,10 +627,10 @@ def _build_question_candidates(
                 ),
                 "level": "L4",
                 "scope": "implementation",
-                "question_text": "핵심 구현과 예외·검증 처리는 코드에서 어떻게 동작하나요?",
+                "question_text": l4_text,
                 "grounding_snapshot": {
                     "evidence_ids": eids[:_MAX_EVIDENCE_PER_ANSWER],
-                    "event_ids": [target_ev.id] if target_ev else [],
+                    "event_ids": [iev.id for iev in impl_pair],
                     "decision_id": None,
                     "files": [
                         mask_sensitive_text(ev_by_id[eid].locator)
@@ -974,8 +1026,10 @@ def _evaluate_rule_coverage(
 
 
 _QUOTE_CHARS = 120
+_MAX_EVENTS_FOR_QUESTIONS = 500  # bounded read; ordering by log position happens after it
 
 
+_TOOL_MARKER_RE = re.compile(r"\[도구 호출[^\]]*\]")
 _QUOTE_MIN_CHARS = 8  # same floor as a verify_claim support quote; drops replies like "응"
 
 
@@ -991,8 +1045,8 @@ def _record_quotes(
     lines: list[tuple[int, int, str]] = []
     for order, ev in enumerate(evidences):
         text = " ".join(mask_sensitive_text(ev.safe_excerpt or "").split())
-        if len(text) < _QUOTE_MIN_CHARS:
-            continue
+        if len(text) < _QUOTE_MIN_CHARS or _TOOL_MARKER_RE.fullmatch(text):
+            continue  # TC-68: "[도구 호출: Edit]" is a server marker, not what the record says
         hits = sum(1 for k in keys if k in text)
         short = text if len(text) <= _QUOTE_CHARS else text[: _QUOTE_CHARS - 1] + "…"
         lines.append((-hits, order, short))
