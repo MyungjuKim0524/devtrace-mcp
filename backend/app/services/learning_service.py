@@ -682,13 +682,11 @@ def _build_question_candidates(
                 "question_key": _question_key(project.id, "L5", f"tradeoff:{dec.id}"),
                 "level": "L5",
                 "scope": "decision_tradeoff",
-                # TC-68: the decision text often ends in "결정" itself and the alternative
-                # slot can hold a comparison step rather than an option, so name both neutrally.
                 "question_text": (
-                    f"기록된 결정: '{mask_sensitive_text(dec.decision[:80])}'. 이 방향을 택한 "
-                    "이유는 무엇일까요? 기록된 대안·비교 내용"
-                    f"('{mask_sensitive_text(alt_text[:100])}')과 견주면 무엇을 얻고 무엇을 "
-                    "포기했나요?"
+                    f"기록된 결정: '{mask_sensitive_text(dec.decision[:80])}'. "
+                    f"기록된 대안·비교 항목: '{mask_sensitive_text(alt_text[:100])}'. "
+                    "선택 이유나 대안 비교에 관해 기록에서 무엇을 확인할 수 있나요? "
+                    "기록에 없는 부분은 확인할 수 없다고 답해도 됩니다."
                 ),
                 "grounding_snapshot": {
                     "evidence_ids": (grounding["evidence_ids"] or default_eids)[
