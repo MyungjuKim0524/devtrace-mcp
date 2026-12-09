@@ -1107,15 +1107,17 @@ def build_record_answer(db: Session, project_id: str, question: LearningQuestion
             None,
         )
         quotes.append({"evidence_id": src.id if src else "", "excerpt": text})
-    decision = alternatives = constraints = None
+    decision_id = decision = alternatives = constraints = None
     if snap.get("decision_id"):
         dec = db.get(DecisionRecord, str(snap["decision_id"]))
         if dec is not None and dec.project_id == project_id:
+            decision_id = dec.id
             decision = mask_sensitive_text(dec.decision)[:200]
             alternatives = [mask_sensitive_text(str(a))[:150] for a in (dec.alternatives or [])][:3]
             constraints = [mask_sensitive_text(str(c))[:150] for c in (dec.constraints or [])][:3]
     return {
         "question_id": question.id,
+        "decision_id": decision_id,
         "decision": decision,
         "alternatives": alternatives or [],
         "constraints": constraints or [],
@@ -1222,8 +1224,8 @@ def _build_feedback_text(
     if next_action == NextAction.EVIDENCE_HINT:
         if quotes:
             return (
-                f"기록 한 줄을 보여 드릴게요: “{quotes[0]}”. 이 기록에 따르면 왜 그렇게 했다고 "
-                f"볼 수 있을까요? {gap_label}({gap})은 이 기록과 어떻게 이어지나요?"
+                f"기록 한 줄을 보여 드릴게요: “{quotes[0]}”. 이 기록에서 어떤 행동을 확인할 수 "
+                f"있나요? {gap_label}({gap})은 이 기록과 어떻게 이어지나요?"
             )
         return f"관련 기록을 떠올려 보세요. {gap_label}({gap})은 무엇과 이어지나요?"
     if next_action == NextAction.EXPLAIN_AND_REVERIFY:
@@ -1237,7 +1239,7 @@ def _build_feedback_text(
             )
         else:
             ask = (
-                " 생각해 볼 질문: 이 기록이 말하는 이유가 없었다면 결과는 어떻게 달라졌을까요? "
+                " 생각해 볼 질문: 기록으로 확인할 수 있는 내용과 확인할 수 없는 내용은 무엇인가요? "
                 "자신의 말로 다시 설명해 주세요."
             )
         return (head + ask)[:700]
